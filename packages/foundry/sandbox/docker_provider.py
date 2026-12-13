@@ -11,14 +11,10 @@ from typing import Any
 import docker
 
 from foundry.config.schemas import RuntimeConfig
-from foundry.sandbox.protocol import ExecPriority, ExecResult, Sandbox
+from foundry.sandbox.protocol import ExecPriority, ExecResult, Sandbox, SandboxError
 from foundry.sandbox.semaphore import HeavyExecSemaphore
 from foundry.security.scanner import SecretLeakError, SecretScanner
 from foundry.security.workspace_guard import validate_workspace_tree
-
-
-class SandboxError(Exception):
-    """Raised when sandbox creation, isolation checks, or execution fails."""
 
 
 class LocalDockerProvider:

@@ -175,15 +175,32 @@ class RuntimeSettingsResponse(BaseModel):
     observability: ObservabilityConfig
     budgets: GlobalBudgetConfig
     secrets_backends: list[SecretBackendKind] = Field(default_factory=list)
+    sandbox_provider: Literal["modal", "docker", "replay_mock", "unconfigured"] = "docker"
+    modal_configured: bool = False
+    modal_app_name: str | None = None
+
+
+PreviewEnv = Literal["sandbox", "local", "staging", "production"]
 
 
 class PreviewUrlResponse(BaseModel):
     """Resolved preview URL for the Dashboard iframe (`GET /api/preview/{run_id}/url`)."""
 
     run_id: str
-    env: Literal["local", "staging", "production"]
+    env: PreviewEnv
     url: str | None = None
     available: bool = False
+    provider: str | None = None
+    sandbox_id: str | None = None
+    port: int | None = None
+    detail: str | None = None
+
+
+class PreviewSandboxStartRequest(BaseModel):
+    """Payload to launch an ephemeral Modal sandbox preview server for a run."""
+
+    port: int = Field(default=5173, ge=1024, le=65535)
+    target: Literal["frontend", "backend"] = "frontend"
 
 
 class CreateRunRequest(BaseModel):

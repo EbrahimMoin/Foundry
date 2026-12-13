@@ -53,6 +53,7 @@ import type {
   ModelsConfig,
   NoteRecord,
   OpenAISubscriptionStatus,
+  PreviewEnv,
   PreviewUrlResponse,
   ProjectSummary,
   ProviderCatalogEntry,
@@ -1207,7 +1208,7 @@ export const api = {
       }
     ),
 
-  getPreviewUrl: (runId: string, env: "local" | "staging" | "production" = "local") =>
+  getPreviewUrl: (runId: string, env: PreviewEnv = "local") =>
     request<PreviewUrlResponse>(
       `/api/preview/${runId}/url?env=${env}`,
       undefined,
@@ -1217,7 +1218,77 @@ export const api = {
           env,
           url: null,
           available: false,
+          provider: env === "sandbox" ? "modal" : null,
         }
+    ),
+
+  startSandboxPreview: (
+    runId: string,
+    payload: { port?: number; target?: "frontend" | "backend" } = {}
+  ) =>
+    request<PreviewUrlResponse>(
+      `/api/preview/${runId}/sandbox`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          port: payload.port ?? (payload.target === "backend" ? 8000 : 5173),
+          target: payload.target ?? "frontend",
+        }),
+      },
+      () => {
+        const port = payload.port ?? (payload.target === "backend" ? 8000 : 5173);
+        const demoUrl = `https://demo-${runId.slice(-6)}-${port}.modal.host`;
+        const entry: PreviewUrlResponse = {
+          run_id: runId,
+          env: "sandbox",
+          url: demoUrl,
+          available: true,
+          provider: "modal",
+          sandbox_id: `sb_demo_${runId.slice(-6)}`,
+          port,
+        };
+        mockStore.previews[runId] = {
+          sandbox: entry,
+          local: mockStore.previews[runId]?.local ?? {
+            run_id: runId,
+            env: "local",
+            url: "http://127.0.0.1:5173",
+            available: false,
+          },
+          staging: mockStore.previews[runId]?.staging ?? {
+            run_id: runId,
+            env: "staging",
+            url: null,
+            available: false,
+          },
+          production: mockStore.previews[runId]?.production ?? {
+            run_id: runId,
+            env: "production",
+            url: null,
+            available: false,
+          },
+        };
+        return entry;
+      }
+    ),
+
+  stopSandboxPreview: (runId: string) =>
+    request<PreviewUrlResponse>(
+      `/api/preview/${runId}/sandbox`,
+      { method: "DELETE" },
+      () => {
+        const stopped: PreviewUrlResponse = {
+          run_id: runId,
+          env: "sandbox",
+          url: null,
+          available: false,
+          provider: "modal",
+        };
+        if (mockStore.previews[runId]) {
+          mockStore.previews[runId].sandbox = stopped;
+        }
+        return stopped;
+      }
     ),
 };
 

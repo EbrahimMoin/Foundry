@@ -151,7 +151,11 @@ class SandboxLimitsConfig(BaseModel):
     node_max_old_space_mb: int = Field(default=768, ge=128)
 
 
+SandboxProviderKind = Literal["auto", "modal", "docker", "replay_mock"]
+
+
 class RuntimeConfig(BaseModel):
+    sandbox_provider: SandboxProviderKind = "auto"
     max_heavy_exec_slots: int = Field(default=2, ge=1, le=8)
     max_concurrent_tasks: int = Field(default=4, ge=1, le=16)
     sandbox_limits: SandboxLimitsConfig = Field(default_factory=SandboxLimitsConfig)

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -13,6 +15,8 @@ from foundry.blackboard.events import EventDispatcher, EventRelay
 from foundry.blackboard.repository import BlackboardRepository
 from foundry.config.loader import CONFIG_DIR_DEFAULT
 from foundry.decisions.service import DecisionService
+from foundry.sandbox.factory import SandboxBackendName
+from foundry.sandbox.protocol import Sandbox, SandboxProvider
 
 
 @dataclass
@@ -44,6 +48,12 @@ class DaemonState:
         ]
     )
     cors_origin_regex: str | None = None
+    sandbox_provider_name: SandboxBackendName = "unconfigured"
+    sandbox_provider: SandboxProvider | None = None
+    modal_app_name: str | None = None
+    active_preview_sandboxes: dict[str, Sandbox] = field(default_factory=dict)
+    preview_workspace_dirs: dict[str, Path] = field(default_factory=dict)
+    max_active_preview_sandboxes: int = 4
     on_startup: Callable[[], Awaitable[None]] | None = None
     on_shutdown: Callable[[], Awaitable[None]] | None = None
 
@@ -66,3 +76,21 @@ class DaemonState:
         if self.auth_provider is not None:
             return self.auth_provider
         return LocalAuthProvider()
+
+    async def cleanup_preview_sandbox(self, run_id: str) -> None:
+        """Destroy an active preview sandbox and remove its staged temporary workspace."""
+        sbx = self.active_preview_sandboxes.pop(run_id, None)
+        if sbx is not None and self.sandbox_provider is not None:
+            with contextlib.suppress(Exception):
+                await self.sandbox_provider.destroy(sbx)
+        ws_dir = self.preview_workspace_dirs.pop(run_id, None)
+        if ws_dir is not None and ws_dir.exists():
+            with contextlib.suppress(OSError):
+                shutil.rmtree(ws_dir)
+
+    async def cleanup_preview_sandboxes(self) -> None:
+        """Destroy all active preview sandboxes cleanly on daemon shutdown."""
+        for run_id in list(self.active_preview_sandboxes):
+            await self.cleanup_preview_sandbox(run_id)
+        for run_id in list(self.preview_workspace_dirs):
+            await self.cleanup_preview_sandbox(run_id)

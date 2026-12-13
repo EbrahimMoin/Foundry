@@ -298,13 +298,22 @@ export interface RuntimeSettingsResponse {
     monthly_usd: number;
   };
   secrets_backends: SecretBackendKind[];
+  sandbox_provider?: "modal" | "docker" | "replay_mock" | "unconfigured";
+  modal_configured?: boolean;
+  modal_app_name?: string | null;
 }
+
+export type PreviewEnv = "sandbox" | "local" | "staging" | "production";
 
 export interface PreviewUrlResponse {
   run_id: string;
-  env: "local" | "staging" | "production";
+  env: PreviewEnv;
   url: string | null;
   available: boolean;
+  provider?: string | null;
+  sandbox_id?: string | null;
+  port?: number | null;
+  detail?: string | null;
 }
 
 export interface BlackboardEvent {

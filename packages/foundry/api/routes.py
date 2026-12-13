@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import tempfile
 from collections import defaultdict
-from typing import Any, Literal, cast
+from pathlib import Path
+from typing import Annotated, Any, Literal, cast
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from ulid import ULID
@@ -34,6 +36,8 @@ from foundry.api.schemas import (
     NoteCreateRequest,
     OpenAISubscriptionStatusResponse,
     OpenAISubscriptionUpdateRequest,
+    PreviewEnv,
+    PreviewSandboxStartRequest,
     PreviewUrlResponse,
     ProjectSummary,
     ProviderCatalogResponse,
@@ -90,7 +94,17 @@ from foundry.config.schemas import (
 from foundry.gateway.protocol import GatewayRequest, TransportError
 from foundry.gateway.router import GatewayPolicyError, ModelGateway
 from foundry.gateway.transports.openai_codex_cli import detect_codex_cli
+from foundry.sandbox import (
+    ModalSandboxConfig,
+    ModalSandboxProvider,
+    PreviewCapableSandboxProvider,
+    SandboxError,
+    detect_sandbox_backend,
+    is_modal_configured,
+    sync_worktree_to_workspace,
+)
 from foundry.security.vault import VaultError
+from foundry.stack_packs import get_stack_pack
 
 api_router = APIRouter(prefix="/api", tags=["daemon"])
 
@@ -1229,6 +1243,13 @@ async def get_settings_runtime(request: Request) -> RuntimeSettingsResponse:
             else default_foundry_config()
         )
         secrets_backends = list(cfg.secrets.backend_order)
+    modal_ok = is_modal_configured() or st.sandbox_provider_name == "modal"
+    sandbox_name = (
+        st.sandbox_provider_name
+        if st.sandbox_provider_name != "unconfigured"
+        else detect_sandbox_backend(cfg.runtime.sandbox_provider)
+    )
+    app_name = st.modal_app_name or (ModalSandboxConfig.from_env().app_name if modal_ok else None)
     return RuntimeSettingsResponse(
         server=cfg.server,
         runtime=cfg.runtime,
@@ -1236,6 +1257,9 @@ async def get_settings_runtime(request: Request) -> RuntimeSettingsResponse:
         observability=cfg.observability,
         budgets=cfg.budgets,
         secrets_backends=secrets_backends,
+        sandbox_provider=sandbox_name,
+        modal_configured=modal_ok,
+        modal_app_name=app_name,
     )
 
 
@@ -1674,22 +1698,235 @@ async def delete_settings_agent(agent_id: str, request: Request) -> AgentRosterC
     return updated
 
 
+def _prepare_preview_workspace(st: DaemonState, run: RunRecord) -> Path:
+    """Create an isolated, .git-free workspace directory for launching a live preview sandbox."""
+    ws_dir = Path(tempfile.mkdtemp(prefix=f"foundry-preview-{run.id}-"))
+    project_root = st.project_dir
+    if (project_root / "frontend").is_dir() or (project_root / "backend").is_dir():
+        sync_worktree_to_workspace(project_root, ws_dir)
+    else:
+        pack = get_stack_pack("fastapi-react-postgres")
+        pack.scaffold(ws_dir, app_name=run.project_id or "foundry-app")
+    return ws_dir
+
+
+def _build_preview_command(target: Literal["frontend", "backend"], port: int) -> list[str]:
+    if target == "backend":
+        return [
+            "uvicorn",
+            "app.main:app",
+            "--app-dir",
+            "backend",
+            "--host",
+            "0.0.0.0",  # noqa: S104
+            "--port",
+            str(port),
+        ]
+    return [
+        "sh",
+        "-lc",
+        (
+            "if [ -x frontend/node_modules/.bin/vite ]; then "
+            f"pnpm --dir frontend exec vite --host 0.0.0.0 --port {port}; "
+            "else "
+            f"python3 -m http.server {port} --directory frontend; "
+            "fi"
+        ),
+    ]
+
+
 @api_router.get("/preview/{run_id}/url", response_model=PreviewUrlResponse)
 async def get_preview_url(
     run_id: str,
     request: Request,
-    env: Literal["local", "staging", "production"] = Query(default="local"),
+    env: Annotated[PreviewEnv, Query()] = "local",
 ) -> PreviewUrlResponse:
     st = _state(request)
     await _require_run_access(st, run_id, _current_user_id(request))
 
+    if env == "sandbox":
+        active_sbx = st.active_preview_sandboxes.get(run_id)
+        if active_sbx is not None and isinstance(
+            st.sandbox_provider, PreviewCapableSandboxProvider
+        ):
+            try:
+                tunnels = await st.sandbox_provider.get_preview_urls(active_sbx)
+            except SandboxError as exc:
+                return PreviewUrlResponse(
+                    run_id=run_id,
+                    env="sandbox",
+                    url=st.preview_urls.get(run_id, {}).get("sandbox"),
+                    available=False,
+                    provider=active_sbx.provider,
+                    sandbox_id=active_sbx.container_id,
+                    detail=str(exc),
+                )
+            if tunnels:
+                port, url = next(iter(sorted(tunnels.items())))
+                st.preview_urls.setdefault(run_id, {})["sandbox"] = url
+                return PreviewUrlResponse(
+                    run_id=run_id,
+                    env="sandbox",
+                    url=url,
+                    available=True,
+                    provider=active_sbx.provider,
+                    sandbox_id=active_sbx.container_id,
+                    port=port,
+                )
+        resolved = st.preview_urls.get(run_id, {}).get("sandbox")
+        detail = (
+            None
+            if resolved
+            else (
+                "Cloud sandbox preview not started yet. Click Start Preview to launch a Modal VM."
+                if isinstance(st.sandbox_provider, PreviewCapableSandboxProvider)
+                else "Set MODAL_TOKEN_ID and MODAL_TOKEN_SECRET to enable cloud sandbox previews."
+            )
+        )
+        return PreviewUrlResponse(
+            run_id=run_id,
+            env="sandbox",
+            url=resolved,
+            available=bool(resolved),
+            provider=st.sandbox_provider_name,
+            detail=detail,
+        )
+
     run_urls = st.preview_urls.get(run_id, {})
     resolved = run_urls.get(env)
-    if resolved is None and env == "local":
+    if resolved is None and env == "local" and st.storage_mode != "db":
         resolved = st.default_local_preview_url
     return PreviewUrlResponse(
         run_id=run_id,
         env=env,
         url=resolved,
         available=resolved is not None,
+    )
+
+
+@api_router.post("/preview/{run_id}/sandbox", response_model=PreviewUrlResponse)
+async def start_sandbox_preview(
+    run_id: str,
+    body: PreviewSandboxStartRequest,
+    request: Request,
+) -> PreviewUrlResponse:
+    st = _state(request)
+    run = await _require_run_access(st, run_id, _current_user_id(request))
+    provider = st.sandbox_provider
+    if not isinstance(provider, PreviewCapableSandboxProvider):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Cloud preview sandbox provider is not configured. "
+                "Set MODAL_TOKEN_ID and MODAL_TOKEN_SECRET."
+            ),
+        )
+
+    existing = st.active_preview_sandboxes.get(run_id)
+    if existing is not None and body.port in existing.preview_urls:
+        tunnels = await provider.get_preview_urls(existing, ports=[body.port])
+        if body.port in tunnels:
+            url = tunnels[body.port]
+            st.preview_urls.setdefault(run_id, {})["sandbox"] = url
+            return PreviewUrlResponse(
+                run_id=run_id,
+                env="sandbox",
+                url=url,
+                available=True,
+                provider=existing.provider,
+                sandbox_id=existing.container_id,
+                port=body.port,
+            )
+
+    if existing is not None:
+        await st.cleanup_preview_sandbox(run_id)
+    elif len(st.active_preview_sandboxes) >= st.max_active_preview_sandboxes:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Maximum active preview sandboxes ({st.max_active_preview_sandboxes}) reached. "
+                "Stop another preview first."
+            ),
+        )
+
+    ws_dir = _prepare_preview_workspace(st, run)
+    st.preview_workspace_dirs[run_id] = ws_dir
+    pack = get_stack_pack("fastapi-react-postgres")
+    try:
+        if isinstance(provider, ModalSandboxProvider):
+            sbx = await provider.create(
+                f"preview_{run_id}",
+                pack.sandbox_image,
+                ws_dir,
+                {},
+                preview_ports=[body.port],
+                allow_network=False,
+            )
+        else:
+            sbx = await provider.create(
+                f"preview_{run_id}",
+                pack.sandbox_image,
+                ws_dir,
+                {},
+            )
+        port, url = await provider.start_preview_server(
+            sbx,
+            _build_preview_command(body.target, body.port),
+            port=body.port,
+        )
+    except SandboxError as exc:
+        await st.cleanup_preview_sandbox(run_id)
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except Exception:
+        await st.cleanup_preview_sandbox(run_id)
+        raise
+
+    st.active_preview_sandboxes[run_id] = sbx
+    st.preview_urls.setdefault(run_id, {})["sandbox"] = url
+    await st.repo.emit_event(
+        run_id=run_id,
+        event_type="preview.started",
+        subject_id=sbx.container_id,
+        payload={
+            "provider": sbx.provider,
+            "sandbox_id": sbx.container_id,
+            "port": port,
+            "url": url,
+            "target": body.target,
+        },
+    )
+    await st.relay.flush_once()
+    return PreviewUrlResponse(
+        run_id=run_id,
+        env="sandbox",
+        url=url,
+        available=True,
+        provider=sbx.provider,
+        sandbox_id=sbx.container_id,
+        port=port,
+    )
+
+
+@api_router.delete("/preview/{run_id}/sandbox", response_model=PreviewUrlResponse)
+async def stop_sandbox_preview(run_id: str, request: Request) -> PreviewUrlResponse:
+    st = _state(request)
+    await _require_run_access(st, run_id, _current_user_id(request))
+    existing = st.active_preview_sandboxes.get(run_id)
+    prev_id = existing.container_id if existing is not None else None
+    await st.cleanup_preview_sandbox(run_id)
+    if run_id in st.preview_urls:
+        st.preview_urls[run_id].pop("sandbox", None)
+    await st.repo.emit_event(
+        run_id=run_id,
+        event_type="preview.stopped",
+        subject_id=prev_id,
+        payload={"provider": st.sandbox_provider_name},
+    )
+    await st.relay.flush_once()
+    return PreviewUrlResponse(
+        run_id=run_id,
+        env="sandbox",
+        url=None,
+        available=False,
+        provider=st.sandbox_provider_name,
     )

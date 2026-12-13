@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import importlib.util
 import os
 import shutil
 import subprocess
@@ -48,7 +49,17 @@ from foundry.decisions import DecisionService
 from foundry.gateway.cassette import CassetteStore, MissPolicy
 from foundry.gateway.protocol import GatewayRequest, GatewayResponse
 from foundry.gateway.router import ModelGateway
-from foundry.sandbox import HeavyExecSemaphore, LocalDockerProvider, SandboxProvider
+from foundry.sandbox import (
+    HeavyExecSemaphore,
+    ModalSandboxConfig,
+    ModalSandboxProvider,
+    SandboxError,
+    SandboxProvider,
+    detect_sandbox_backend,
+    is_modal_configured,
+    resolve_sandbox_provider,
+)
+from foundry.sandbox.factory import SandboxBackendName
 from foundry.security.vault import CredentialVault, ServerSecretCipher, VaultError
 from foundry.stack_packs import get_stack_pack
 from foundry.supervisor import (
@@ -376,15 +387,28 @@ def stack_scaffold(
 def sandbox_check(
     infra_dir: Annotated[Path | None, typer.Option(help="Path to infra directory")] = None,
 ) -> None:
-    """Verify Docker Engine availability, compose file, and sandbox Dockerfile readiness."""
+    """Verify Modal Cloud Sandbox and/or optional Docker readiness."""
     infra = infra_dir or (Path.cwd() / "infra")
     compose_ok = (infra / "docker-compose.yml").exists()
     dockerfile_ok = (infra / "sandbox.Dockerfile").exists()
     docker_bin = shutil.which("docker")
     git_bin = shutil.which("git")
+    modal_cfg = ModalSandboxConfig.from_env()
+    modal_sdk_ok = importlib.util.find_spec("modal") is not None
+    modal_creds_ok = is_modal_configured()
+    active_backend = detect_sandbox_backend("auto")
 
     console.print(f"Daemon git binary: [cyan]{git_bin or 'missing'}[/cyan]")
-    console.print(f"Docker CLI binary: [cyan]{docker_bin or 'not installed in WSL2'}[/cyan]")
+    console.print(
+        f"Modal Python SDK: [cyan]{'installed' if modal_sdk_ok else 'not installed'}[/cyan]"
+    )
+    console.print(
+        "Modal credentials (MODAL_TOKEN_ID/SECRET): "
+        f"[cyan]{'configured' if modal_creds_ok else 'missing'}[/cyan]"
+    )
+    console.print(f"Modal app name: [cyan]{modal_cfg.app_name}[/cyan]")
+    console.print(f"Active default sandbox backend: [cyan]{active_backend}[/cyan]")
+    console.print(f"Docker CLI binary: [cyan]{docker_bin or 'not installed (optional)'}[/cyan]")
     console.print(
         f"infra/docker-compose.yml: [cyan]{'present' if compose_ok else 'missing'}[/cyan]"
     )
@@ -417,12 +441,14 @@ def sandbox_check(
             f"[cyan]{'built' if img_res.returncode == 0 else 'not built yet'}[/cyan]"
         )
 
-    if not git_bin or not compose_ok or not dockerfile_ok:
+    modal_ready = modal_sdk_ok and modal_creds_ok
+    local_docker_ready = bool(git_bin and compose_ok and dockerfile_ok)
+    if not modal_ready and not local_docker_ready:
         raise typer.Exit(code=1)
 
 
 def _resolve_sandbox_provider(
-    sandbox_mode: Literal["auto", "docker", "replay-mock"],
+    sandbox_mode: Literal["auto", "modal", "docker", "replay-mock"],
     *,
     replay: bool,
     runtime_cfg: Any,
@@ -433,24 +459,18 @@ def _resolve_sandbox_provider(
             raise typer.Exit(code=1)
         return ReplayMockSandboxProvider()
 
-    if sandbox_mode == "docker":
-        if not shutil.which("docker"):
-            console.print("[red]Docker binary not found on PATH for '--sandbox docker'.[/red]")
-            raise typer.Exit(code=1)
-        return LocalDockerProvider(
-            runtime_cfg,
-            HeavyExecSemaphore(runtime_cfg.max_heavy_exec_slots),
-        )
-
-    if replay:
+    if sandbox_mode == "auto" and replay:
         return ReplayMockSandboxProvider()
-    if shutil.which("docker"):
-        return LocalDockerProvider(
-            runtime_cfg,
-            HeavyExecSemaphore(runtime_cfg.max_heavy_exec_slots),
+
+    try:
+        return resolve_sandbox_provider(
+            sandbox_mode,
+            runtime_cfg=runtime_cfg,
+            semaphore=HeavyExecSemaphore(runtime_cfg.max_heavy_exec_slots),
         )
-    console.print("[red]Docker binary not found.[/red] Enable Docker in WSL2 or pass '--replay'.")
-    raise typer.Exit(code=1)
+    except SandboxError as exc:
+        console.print(f"[red]{exc}[/red] Pass '--replay' for offline mock mode.")
+        raise typer.Exit(code=1) from exc
 
 
 def _load_b1_runner_cls() -> Any:
@@ -486,8 +506,8 @@ def build_app(
         typer.Option("--replay", help="Replay LLM turns from normalized $0 cassettes"),
     ] = False,
     sandbox: Annotated[
-        Literal["auto", "docker", "replay-mock"],
-        typer.Option(help="Sandbox backend ('auto', 'docker', or offline 'replay-mock')"),
+        Literal["auto", "modal", "docker", "replay-mock"],
+        typer.Option(help="Sandbox backend ('auto', 'modal', 'docker', or offline 'replay-mock')"),
     ] = "auto",
     cassette_dir: Annotated[
         Path,
@@ -588,8 +608,8 @@ def bench_run_b1(
         typer.Option("--replay", help="Replay LLM turns from normalized $0 cassettes"),
     ] = False,
     sandbox: Annotated[
-        Literal["auto", "docker", "replay-mock"],
-        typer.Option(help="Sandbox backend ('auto', 'docker', or offline 'replay-mock')"),
+        Literal["auto", "modal", "docker", "replay-mock"],
+        typer.Option(help="Sandbox backend ('auto', 'modal', 'docker', or offline 'replay-mock')"),
     ] = "auto",
     cassette_dir: Annotated[
         Path,
@@ -1224,6 +1244,17 @@ def serve(
                 cipher=ServerSecretCipher(),
                 default_project_name=resolved_project.name,
             )
+        modal_cfg = ModalSandboxConfig.from_env()
+        sandbox_backend: SandboxBackendName = detect_sandbox_backend(
+            global_cfg.runtime.sandbox_provider
+        )
+        active_sandbox_provider: SandboxProvider | None = None
+        if sandbox_backend == "modal":
+            active_sandbox_provider = ModalSandboxProvider(
+                global_cfg.runtime,
+                HeavyExecSemaphore(global_cfg.runtime.max_heavy_exec_slots),
+                modal_cfg=modal_cfg,
+            )
         daemon_state = DaemonState(
             repo=repo,
             dispatcher=dispatcher,
@@ -1237,6 +1268,9 @@ def serve(
             vault_passphrase=passphrase or os.environ.get("FOUNDRY_VAULT_PASSPHRASE"),
             storage_mode=effective_storage,
             user_store=user_store,
+            sandbox_provider_name=sandbox_backend,
+            sandbox_provider=active_sandbox_provider,
+            modal_app_name=modal_cfg.app_name if sandbox_backend == "modal" else None,
         )
         fastapi_app = create_app(daemon_state)
         console.print(

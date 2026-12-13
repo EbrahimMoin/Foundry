@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from enum import IntEnum
 from pathlib import Path
 from typing import Protocol, runtime_checkable
@@ -10,6 +11,10 @@ from typing import Protocol, runtime_checkable
 from pydantic import BaseModel, Field
 
 _PKG_VERSION_SPLIT_RE = re.compile(r"[=<>!~@;\s\[]")
+
+
+class SandboxError(Exception):
+    """Raised when sandbox creation, isolation checks, or execution fails."""
 
 
 class ExecPriority(IntEnum):
@@ -27,9 +32,11 @@ class Sandbox(BaseModel):
     container_id: str
     workspace_dir: Path
     image: str
+    provider: str = "docker"
     db_name: str | None = None
     database_url: str | None = None
     ephemeral_volumes: list[str] = Field(default_factory=list)
+    preview_urls: dict[int, str] = Field(default_factory=dict)
 
 
 class ExecResult(BaseModel):
@@ -75,7 +82,7 @@ class PackageInstallPolicy(BaseModel):
 
 @runtime_checkable
 class SandboxProvider(Protocol):
-    """Pluggable sandbox backend (v1: LocalDockerProvider)."""
+    """Pluggable sandbox backend (Docker local, Modal cloud, or OS-native)."""
 
     async def create(
         self,
@@ -97,3 +104,25 @@ class SandboxProvider(Protocol):
     ) -> ExecResult: ...
 
     async def destroy(self, sandbox: Sandbox) -> None: ...
+
+
+@runtime_checkable
+class PreviewCapableSandboxProvider(SandboxProvider, Protocol):
+    """Optional extension for sandbox providers that expose tunneled HTTP preview URLs."""
+
+    async def get_preview_urls(
+        self,
+        sandbox: Sandbox,
+        *,
+        ports: Sequence[int] | None = None,
+    ) -> dict[int, str]: ...
+
+    async def start_preview_server(
+        self,
+        sandbox: Sandbox,
+        cmd: list[str],
+        *,
+        port: int = 5173,
+        env: dict[str, str] | None = None,
+        ready_timeout_s: int = 30,
+    ) -> tuple[int, str]: ...

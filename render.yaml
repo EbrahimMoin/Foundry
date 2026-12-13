@@ -16,6 +16,16 @@ services:
         value: "clerk"
       - key: FOUNDRY_AUTO_MIGRATE
         value: "1"
+      - key: FOUNDRY_SANDBOX_PROVIDER
+        value: "modal"
+      - key: FOUNDRY_MODAL_APP_NAME
+        value: "foundry-sandboxes"
+      - key: FOUNDRY_MODAL_IDLE_TIMEOUT_S
+        value: "300"
+      - key: FOUNDRY_MODAL_TIMEOUT_S
+        value: "1800"
+      - key: FOUNDRY_MAX_PREVIEW_SANDBOXES
+        value: "4"
       - key: FOUNDRY_CORS_ORIGIN_REGEX
         value: "^https://[a-z0-9-]+\\.vercel\\.app$"
       - key: DATABASE_URL
@@ -29,4 +39,8 @@ services:
       - key: CLERK_JWKS_URL
         sync: false
       - key: FOUNDRY_CORS_ORIGINS
+        sync: false
+      - key: MODAL_TOKEN_ID
+        sync: false
+      - key: MODAL_TOKEN_SECRET
         sync: false

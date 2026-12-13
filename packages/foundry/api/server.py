@@ -19,7 +19,17 @@ from foundry.blackboard import (
     resolve_dsn,
     resolve_unpooled_dsn,
 )
+from foundry.config.loader import default_foundry_config
 from foundry.decisions import DecisionService
+from foundry.sandbox import (
+    HeavyExecSemaphore,
+    ModalSandboxConfig,
+    ModalSandboxProvider,
+    SandboxProvider,
+    detect_sandbox_backend,
+    is_modal_configured,
+)
+from foundry.sandbox.factory import SandboxBackendName
 from foundry.security.vault import ServerSecretCipher
 
 _DEFAULT_DEV_ORIGINS = [
@@ -91,6 +101,24 @@ def create_cloud_app() -> FastAPI:
         "yes",
     }
 
+    sandbox_mode = os.environ.get("FOUNDRY_SANDBOX_PROVIDER", "auto").strip().lower() or "auto"
+    modal_cfg = ModalSandboxConfig.from_env()
+    sandbox_provider_name: SandboxBackendName = detect_sandbox_backend(
+        sandbox_mode,
+        docker_available=False,
+    )
+    sandbox_provider: SandboxProvider | None = None
+    if sandbox_provider_name == "modal" and is_modal_configured():
+        global_cfg = default_foundry_config()
+        sandbox_provider = ModalSandboxProvider(
+            global_cfg.runtime,
+            HeavyExecSemaphore(global_cfg.runtime.max_heavy_exec_slots),
+            modal_cfg=modal_cfg,
+        )
+
+    raw_max_previews = os.environ.get("FOUNDRY_MAX_PREVIEW_SANDBOXES", "").strip()
+    max_preview_sandboxes = int(raw_max_previews) if raw_max_previews.isdigit() else 4
+
     async def _on_startup() -> None:
         if auto_migrate:
             await db.migrate()
@@ -111,6 +139,10 @@ def create_cloud_app() -> FastAPI:
         auth_provider=auth_provider,
         cors_origins=_parse_cors_origins(),
         cors_origin_regex=_parse_cors_origin_regex(),
+        sandbox_provider_name=sandbox_provider_name,
+        sandbox_provider=sandbox_provider,
+        modal_app_name=modal_cfg.app_name,
+        max_active_preview_sandboxes=max(1, max_preview_sandboxes),
         on_startup=_on_startup,
         on_shutdown=_on_shutdown,
     )

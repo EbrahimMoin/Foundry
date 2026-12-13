@@ -23,6 +23,7 @@ dependencies = [
     "langgraph>=0.3",
     "langgraph-checkpoint-postgres>=2.0",
     "mcp>=1.2",
+    "modal>=1.0",
     "openai>=1.50",
     "psycopg[binary,pool]>=3.2",
     "pydantic>=2.7",
@@ -79,7 +80,7 @@ warn_redundant_casts = true
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
-module = ["asyncpg", "docker"]
+module = ["asyncpg", "docker", "modal", "modal.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -90,4 +91,5 @@ asyncio_default_fixture_loop_scope = "function"
 markers = [
     "live_llm: hits live external LLM APIs (skipped in offline CI)",
     "live_docker: requires live Docker Engine and Postgres container (skipped in offline CI)",
+    "live_modal: requires live Modal credentials MODAL_TOKEN_ID/MODAL_TOKEN_SECRET (skipped in offline CI)",
 ]

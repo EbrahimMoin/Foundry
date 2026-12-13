@@ -15,6 +15,7 @@ import type {
   ModelsConfig,
   NoteRecord,
   OpenAISubscriptionStatus,
+  PreviewEnv,
   PreviewUrlResponse,
   ProjectSummary,
   ProviderCatalogEntry,
@@ -794,6 +795,9 @@ export const INITIAL_MOCK_RUNTIME_SETTINGS: RuntimeSettingsResponse = {
   observability: { local_tracing: true, phoenix: false, langsmith_export: false },
   budgets: { monthly_usd: 25.0 },
   secrets_backends: ["keyring", "encrypted_vault"],
+  sandbox_provider: "modal",
+  modal_configured: false,
+  modal_app_name: "foundry-sandboxes",
 };
 
 export const INITIAL_MOCK_EVENTS: Record<string, BlackboardEvent[]> = {
@@ -844,14 +848,28 @@ export const INITIAL_MOCK_EVENTS: Record<string, BlackboardEvent[]> = {
 
 export const INITIAL_MOCK_PREVIEWS: Record<
   string,
-  Record<"local" | "staging" | "production", PreviewUrlResponse>
+  Record<PreviewEnv, PreviewUrlResponse>
 > = {
   [PRIMARY_RUN_ID]: {
+    sandbox: {
+      run_id: PRIMARY_RUN_ID,
+      env: "sandbox",
+      url: null,
+      available: false,
+      provider: "modal",
+    },
     local: { run_id: PRIMARY_RUN_ID, env: "local", url: "http://127.0.0.1:5173", available: false },
     staging: { run_id: PRIMARY_RUN_ID, env: "staging", url: null, available: false },
     production: { run_id: PRIMARY_RUN_ID, env: "production", url: null, available: false },
   },
   [SECONDARY_RUN_ID]: {
+    sandbox: {
+      run_id: SECONDARY_RUN_ID,
+      env: "sandbox",
+      url: null,
+      available: false,
+      provider: "modal",
+    },
     local: { run_id: SECONDARY_RUN_ID, env: "local", url: "http://127.0.0.1:5173", available: false },
     staging: { run_id: SECONDARY_RUN_ID, env: "staging", url: null, available: false },
     production: { run_id: SECONDARY_RUN_ID, env: "production", url: null, available: false },

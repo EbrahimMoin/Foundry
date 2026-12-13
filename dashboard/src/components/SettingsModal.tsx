@@ -669,6 +669,15 @@ export function SettingsModal({
                     >
                       {[
                         {
+                          label: "Active sandbox runtime",
+                          value:
+                            runtimeSettings.sandbox_provider === "modal"
+                              ? `Modal Cloud Sandboxes (${runtimeSettings.modal_app_name ?? "foundry-sandboxes"})`
+                              : runtimeSettings.sandbox_provider === "docker"
+                                ? "Local Docker (optional legacy)"
+                                : "Unconfigured (set MODAL_TOKEN_ID/SECRET)",
+                        },
+                        {
                           label: "Heavy execution semaphore",
                           value: `${runtimeSettings.runtime.max_heavy_exec_slots} slots · ${runtimeSettings.runtime.sandbox_limits.memory} RAM / ${runtimeSettings.runtime.sandbox_limits.cpus} CPU`,
                         },
