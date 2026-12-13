@@ -1147,6 +1147,14 @@ def serve(
         str | None,
         typer.Option(help="Vault passphrase kept only in daemon RAM (or FOUNDRY_VAULT_PASSPHRASE)"),
     ] = None,
+    manage_infra: Annotated[
+        bool,
+        typer.Option(
+            "--manage-infra/--no-manage-infra",
+            help="Auto-start Postgres/egress-proxy before serving and stop on exit",
+        ),
+    ] = True,
+    infra_dir: Annotated[Path | None, typer.Option(help="Path to infra directory")] = None,
 ) -> None:
     """Serve the Foundry Daemon HTTP API, WebSocket stream, and Dashboard v0.5."""
     import uvicorn
@@ -1159,23 +1167,49 @@ def serve(
     bind_host = host or global_cfg.server.host
     bind_port = port or global_cfg.server.port
     resolved_project = project_dir or Path.cwd()
-    repo, _db = _open_blackboard(dsn, state_file)
-    dispatcher = EventDispatcher(repo)
-    relay = EventRelay(repo, dispatcher)
-    decisions = DecisionService(repo)
-    listen_dsn = resolve_dsn(dsn) if state_file is None else None
-    daemon_state = DaemonState(
-        repo=repo,
-        dispatcher=dispatcher,
-        relay=relay,
-        decisions=decisions,
-        config_dir=config_dir,
-        project_dir=resolved_project,
-        dashboard_dir=dashboard_dir if dashboard_dir.is_dir() else None,
-        listen_dsn=listen_dsn,
-        start_relay_in_lifespan=True,
-        vault_passphrase=passphrase or os.environ.get("FOUNDRY_VAULT_PASSPHRASE"),
-    )
-    fastapi_app = create_app(daemon_state)
-    console.print(f"[green]Foundry Daemon listening at[/green] http://{bind_host}:{bind_port}")
-    uvicorn.run(fastapi_app, host=bind_host, port=bind_port)
+    should_manage_infra = manage_infra and state_file is None and dsn is None
+    compose_path = _compose_file(infra_dir)
+    infra_started = False
+
+    if should_manage_infra:
+        console.print("[cyan]Starting Foundry infrastructure (Postgres + egress-proxy)...[/cyan]")
+        up_res = _run_compose(["up", "-d", "--wait"], compose_path)
+        if up_res.returncode != 0:
+            err_detail = up_res.stderr or up_res.stdout
+            console.print(f"[red]docker compose up failed:[/red]\n{err_detail}")
+            raise typer.Exit(code=up_res.returncode)
+        infra_started = True
+        console.print("[green]Foundry infrastructure is ready.[/green]")
+
+    try:
+        repo, _db = _open_blackboard(dsn, state_file)
+        dispatcher = EventDispatcher(repo)
+        relay = EventRelay(repo, dispatcher)
+        decisions = DecisionService(repo)
+        listen_dsn = resolve_dsn(dsn) if state_file is None else None
+        daemon_state = DaemonState(
+            repo=repo,
+            dispatcher=dispatcher,
+            relay=relay,
+            decisions=decisions,
+            config_dir=config_dir,
+            project_dir=resolved_project,
+            dashboard_dir=dashboard_dir if dashboard_dir.is_dir() else None,
+            listen_dsn=listen_dsn,
+            start_relay_in_lifespan=True,
+            vault_passphrase=passphrase or os.environ.get("FOUNDRY_VAULT_PASSPHRASE"),
+        )
+        fastapi_app = create_app(daemon_state)
+        console.print(f"[green]Foundry Daemon listening at[/green] http://{bind_host}:{bind_port}")
+        uvicorn.run(fastapi_app, host=bind_host, port=bind_port)
+    finally:
+        if infra_started:
+            down_res = _run_compose(["down"], compose_path)
+            if down_res.returncode == 0:
+                console.print(
+                    "[yellow]Foundry infrastructure stopped "
+                    "(Postgres data preserved in foundry_pgdata).[/yellow]"
+                )
+            else:
+                err_detail = down_res.stderr or down_res.stdout
+                console.print(f"[red]Warning: docker compose down failed:[/red]\n{err_detail}")

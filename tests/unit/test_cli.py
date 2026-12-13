@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
+from typing import Any
 
+import pytest
+import yaml
 from typer.testing import CliRunner
 
+from foundry.blackboard.repository import InMemoryBlackboardRepository
 from foundry.cli.main import app
 
 runner = CliRunner()
@@ -211,3 +216,124 @@ def test_cli_run_start_status_and_resume_offline(tmp_path: Path) -> None:
     )
     assert locks_res.exit_code == 0, locks_res.stdout
     assert "No active write reservations" in locks_res.stdout
+
+
+def test_compose_restart_policy_is_no() -> None:
+    compose = yaml.safe_load(Path("infra/docker-compose.yml").read_text(encoding="utf-8"))
+    services = compose["services"]
+    assert services["postgres"]["restart"] == "no"
+    assert services["egress-proxy"]["restart"] == "no"
+
+
+def test_cli_serve_auto_manages_infra_on_start_and_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+
+    calls: list[list[str]] = []
+    fake_infra = tmp_path / "infra"
+    fake_infra.mkdir()
+    (fake_infra / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8")
+
+    def _fake_compose(args: list[str], compose_path: Path) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(
+            args=["docker", "compose", "-f", str(compose_path), *args],
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr("foundry.cli.main._run_compose", _fake_compose)
+    monkeypatch.setattr(
+        "foundry.cli.main._open_blackboard",
+        lambda *_args, **_kwargs: (InMemoryBlackboardRepository(), None),
+    )
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    cfg_dir = tmp_path / "cfg"
+    proj_dir = tmp_path / "proj"
+    res = runner.invoke(
+        app,
+        [
+            "serve",
+            "--config-dir",
+            str(cfg_dir),
+            "--project-dir",
+            str(proj_dir),
+            "--infra-dir",
+            str(fake_infra),
+        ],
+    )
+    assert res.exit_code == 0, res.stdout
+    assert calls == [["up", "-d", "--wait"], ["down"]]
+
+    # Verify Ctrl+C / KeyboardInterrupt still stops containers via finally block
+    calls.clear()
+
+    def _interrupt(*_args: Any, **_kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(uvicorn, "run", _interrupt)
+    runner.invoke(
+        app,
+        [
+            "serve",
+            "--config-dir",
+            str(cfg_dir),
+            "--project-dir",
+            str(proj_dir),
+            "--infra-dir",
+            str(fake_infra),
+        ],
+    )
+    assert calls == [["up", "-d", "--wait"], ["down"]]
+
+
+def test_cli_serve_skips_infra_with_no_manage_infra_or_state_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+
+    calls: list[list[str]] = []
+
+    def _fake_compose(args: list[str], compose_path: Path) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(
+            args=["docker", "compose", "-f", str(compose_path), *args],
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr("foundry.cli.main._run_compose", _fake_compose)
+    monkeypatch.setattr(
+        "foundry.cli.main._open_blackboard",
+        lambda *_args, **_kwargs: (InMemoryBlackboardRepository(), None),
+    )
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    cfg_dir = tmp_path / "cfg2"
+    proj_dir = tmp_path / "proj2"
+    state_file = tmp_path / "state.json"
+
+    for extra in [
+        ["--no-manage-infra"],
+        ["--state-file", str(state_file)],
+        ["--dsn", "postgresql+asyncpg://foundry:pw@127.0.0.1:5433/db"],
+    ]:
+        res = runner.invoke(
+            app,
+            [
+                "serve",
+                "--config-dir",
+                str(cfg_dir),
+                "--project-dir",
+                str(proj_dir),
+                *extra,
+            ],
+        )
+        assert res.exit_code == 0, res.stdout
+        assert calls == []

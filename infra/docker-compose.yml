@@ -6,7 +6,7 @@ services:
   postgres:
     image: pgvector/pgvector:pg16@sha256:484e838076e04939d27d3e176e91c86eea96236126023be8d3059761122e579f
     container_name: foundry-postgres
-    restart: unless-stopped
+    restart: "no"
     environment:
       POSTGRES_USER: ${FOUNDRY_PG_USER:-foundry}
       POSTGRES_PASSWORD: ${FOUNDRY_PG_PASSWORD:-foundry_local_dev}
@@ -36,7 +36,7 @@ services:
     # Bypass stock wrapper entrypoint so it never attempts sed on read-only mounted config.
     image: monokal/tinyproxy@sha256:2c1b6f187fe18a993ec6e88cdb12c8f1d28d7416bd73492289aa5f74f687c672
     container_name: foundry-egress-proxy
-    restart: unless-stopped
+    restart: "no"
     entrypoint: ["tinyproxy", "-d", "-c", "/etc/tinyproxy/tinyproxy.conf"]
     volumes:
       - ./tinyproxy/tinyproxy.conf:/etc/tinyproxy/tinyproxy.conf:ro
