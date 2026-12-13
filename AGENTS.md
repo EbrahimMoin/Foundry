@@ -34,6 +34,12 @@ All deferred features (Stage A Cloud Deploy, Dashboard v1.0, Core Ablations, Mer
 2. **No Upward Imports:** Lower-level packages (`config`, `security`, `gateway`, `sandbox`) must **never** import from higher-level orchestration packages (`supervisor`, `agents`, `api`).
 3. **Every Slice Must Run Cleanly:** Never leave half-wired stubs that break the CLI or test suite. At the end of every approved task, `foundry --help` and `pytest` must pass 100%.
 
+### Product Deployment Roadmap (Dual-Track, Zero-Docker Direction)
+Reference [docs/DEPLOYMENT_ROADMAP.md](file:///c:/Users/ebrah/OneDrive/Desktop/Foundry/docs/DEPLOYMENT_ROADMAP.md) for active deployment slices:
+- **Active Focus — Track A (\$0/mo Web-First Cloud):** Vercel Hobby (`dashboard/` SPA) + Render Free (FastAPI backend with 512 MB RAM guardrails & zero-rewrite upgrade path to Render Starter / Railway) + Neon Free Postgres + Clerk Auth + Cloud `SandboxProvider` (Modal / E2B). No mandatory Docker.
+- **Planned Next — Track B (Zero-Docker Downloadable Desktop & CLI App):** Tauri wrapper + `SQLiteBlackboardRepository` (`~/.foundry/foundry.db`) + `NativeLocalSandboxProvider` (OS-native sandboxing) + optional cloud sync.
+- Keep `LocalDockerProvider` and `infra/docker-compose.yml` purely as optional legacy self-hosted adapters behind `SandboxProvider`; never introduce mandatory Docker dependencies in Track A or Track B features.
+
 ---
 
 ## 3. Non-Negotiable Architectural & Supply-Chain Guardrails
