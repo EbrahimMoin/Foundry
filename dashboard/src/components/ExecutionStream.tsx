@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, Lock, MessageSquarePlus, X } from "lucide-react";
+import { Check, ExternalLink, Lock, MessageSquarePlus, Play, X } from "lucide-react";
 import type { InspectorSection } from "./CommandDock";
 import type {
   AgentRecord,
@@ -28,12 +28,36 @@ interface ExecutionStreamProps {
   demoMode: boolean;
   onOpenSettings: () => void;
   onOpenAgentsStudio: () => void;
+  onStartBuild?: () => Promise<void>;
+  onResumeBuild?: () => Promise<void>;
+  onOpenPreview?: () => void;
   onResolveDecision: (
     decisionId: string,
     body: { action: "approve" | "reject"; choice?: unknown; feedback?: string }
   ) => Promise<void>;
   onOpenInspector: (section: InspectorSection) => void;
   onOpenWorkspaceTasks: () => void;
+}
+
+const PIPELINE_STEPS: ReadonlyArray<{ key: string; label: string; pct: number }> = [
+  { key: "planning", label: "Plan", pct: 15 },
+  { key: "architecture", label: "Architecture", pct: 30 },
+  { key: "contracts", label: "Contracts", pct: 50 },
+  { key: "wave1", label: "Wave 1", pct: 72 },
+  { key: "wave2", label: "Wave 2", pct: 90 },
+  { key: "done", label: "Done", pct: 100 },
+];
+
+function resolvePhasePct(phase: string): number {
+  const norm = phase.toLowerCase();
+  if (norm === "done" || norm === "completed") return 100;
+  if (norm === "wave2") return 88;
+  if (norm === "wave1") return 68;
+  if (norm === "contracts") return 48;
+  if (norm === "architecture") return 30;
+  if (norm === "waiting_decision") return 25;
+  if (norm === "building") return 60;
+  return 15;
 }
 
 function formatOption(opt: string): string {
@@ -54,6 +78,9 @@ export function ExecutionStream({
   demoMode,
   onOpenSettings,
   onOpenAgentsStudio,
+  onStartBuild,
+  onResumeBuild,
+  onOpenPreview,
   onResolveDecision,
   onOpenInspector,
   onOpenWorkspaceTasks,
@@ -62,6 +89,7 @@ export function ExecutionStream({
   const [feedbackById, setFeedbackById] = useState<Record<string, string>>({});
   const [showNote, setShowNote] = useState<Record<string, boolean>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [actionBusy, setActionBusy] = useState(false);
 
   if (!run) return null;
 
@@ -85,6 +113,17 @@ export function ExecutionStream({
   const activeReservations = reservations.filter((r) => !r.released_at);
   const activeAgentsCount = agents.filter((a) => a.status !== "removed").length;
   const projectLabel = run.project_id ?? project?.name ?? "workspace";
+  const phaseNorm = run.phase.toLowerCase();
+  const isTerminal = ["done", "completed", "stopped"].includes(phaseNorm);
+  const isActiveBuild = ["planning", "architecture", "contracts", "wave1", "wave2", "building"].includes(
+    phaseNorm
+  );
+  const canStartOrResume =
+    (phaseNorm === "paused" ||
+      phaseNorm === "failed" ||
+      (phaseNorm === "planning" && tasks.length === 0 && pendingDecisions.length === 0)) &&
+    Boolean(onStartBuild || onResumeBuild);
+  const phasePct = resolvePhasePct(run.phase);
 
   const getActiveChoice = (d: DecisionRecord): string | undefined => {
     if (selectedChoice[d.id]) return selectedChoice[d.id];
@@ -133,26 +172,101 @@ export function ExecutionStream({
           </div>
         )}
 
-        {/* Quiet Chat Header Metadata */}
+        {/* Quiet Chat Header Metadata & Live Pipeline Progress */}
         <div
-          className="pb-3 border-b flex flex-wrap items-center justify-between gap-2 text-[12px] text-[var(--ink-muted)]"
+          className="pb-3 border-b space-y-2.5 text-[12px] text-[var(--ink-muted)]"
           style={{ borderColor: "var(--border-hairline)" }}
         >
-          <div className="min-w-0 truncate">
-            <span className="font-medium text-[var(--ink-primary)]">
-              {chatTitle ?? projectLabel}
-            </span>
-            <span className="mx-1.5">·</span>
-            <span className="font-mono text-[11px]">{shortId(run.id, 12)}</span>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="min-w-0 truncate">
+              <span className="font-medium text-[var(--ink-primary)]">
+                {chatTitle ?? projectLabel}
+              </span>
+              <span className="mx-1.5">·</span>
+              <span className="font-mono text-[11px]">{shortId(run.id, 12)}</span>
+              <span className="mx-1.5">·</span>
+              <span className="font-mono text-[11px] capitalize text-[var(--ink-secondary)]">
+                {run.phase.replace(/_/g, " ")}
+              </span>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              {canStartOrResume && (
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={async () => {
+                    setActionBusy(true);
+                    try {
+                      if (phaseNorm === "paused" && onResumeBuild) {
+                        await onResumeBuild();
+                      } else if (onStartBuild) {
+                        await onStartBuild();
+                      } else if (onResumeBuild) {
+                        await onResumeBuild();
+                      }
+                    } finally {
+                      setActionBusy(false);
+                    }
+                  }}
+                  className="h-6 px-2.5 rounded-full inline-flex items-center gap-1 text-[11px] font-medium disabled:opacity-50"
+                  style={{ backgroundColor: "var(--accent)", color: "#ffffff" }}
+                >
+                  <Play className="w-3 h-3" aria-hidden="true" />
+                  <span>{phaseNorm === "paused" ? "Resume Build" : "Start Build"}</span>
+                </button>
+              )}
+              {(phaseNorm === "done" || phaseNorm === "completed" || (wave1 && wave1.status === "merged")) &&
+                onOpenPreview && (
+                  <button
+                    type="button"
+                    onClick={onOpenPreview}
+                    className="inline-flex items-center gap-1 text-[11.5px] font-medium hover:underline"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    <ExternalLink className="w-3 h-3" aria-hidden="true" />
+                    <span>Open Live Preview</span>
+                  </button>
+                )}
+              <button
+                type="button"
+                onClick={onOpenAgentsStudio}
+                className="font-mono text-[11px] hover:underline"
+                style={{ color: "var(--accent)" }}
+              >
+                {activeAgentsCount} active agents
+              </button>
+            </div>
           </div>
-          <button
-            type="button"
-            onClick={onOpenAgentsStudio}
-            className="font-mono text-[11px] hover:underline"
-            style={{ color: "var(--accent)" }}
-          >
-            {activeAgentsCount} active agents
-          </button>
+
+          <div className="space-y-1">
+            <progress
+              value={isActiveBuild && phasePct < 20 ? undefined : phasePct}
+              max={100}
+              aria-label="Build pipeline progress"
+              className="w-full h-1.5 rounded-full overflow-hidden"
+              style={{ accentColor: "var(--accent)" }}
+            />
+            <div className="flex items-center justify-between gap-2 text-[10.5px] font-mono text-[var(--ink-muted)]">
+              {PIPELINE_STEPS.map((step) => {
+                const active = phaseNorm === step.key;
+                const reached = isTerminal ? step.key === "done" || phaseNorm !== "stopped" : phasePct >= step.pct;
+                return (
+                  <span
+                    key={step.key}
+                    style={
+                      active
+                        ? { color: "var(--accent)", fontWeight: 600 }
+                        : reached
+                          ? { color: "var(--ink-secondary)" }
+                          : undefined
+                    }
+                  >
+                    {step.label}
+                  </span>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         {/* Conversational Thread (Messages from `human_chat` thread) */}

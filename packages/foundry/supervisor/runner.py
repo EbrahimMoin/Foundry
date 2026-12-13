@@ -34,6 +34,7 @@ from foundry.contracts.service import ContractService
 from foundry.decisions.service import DecisionService
 from foundry.gateway.cassette import CassetteStore
 from foundry.gateway.router import ModelGateway, RunBudgetState
+from foundry.security.vault import SecretReader
 from foundry.stack_packs import FastAPIReactPostgresPack, StackPack
 from foundry.supervisor.waves import (
     advance_ready_tasks,
@@ -77,6 +78,8 @@ class RunSupervisor:
         deploy_target: str = "local_compose",
         stack_pack: StackPack | None = None,
         gateway: ModelGateway | None = None,
+        vault: SecretReader | None = None,
+        relay: EventRelay | None = None,
         cassettes: CassetteStore | None = None,
         checkpointer: Any | None = None,
         adr_dir: Path | None = None,
@@ -92,6 +95,7 @@ class RunSupervisor:
         self.deploy_target = deploy_target
         self.stack_pack: StackPack = stack_pack or FastAPIReactPostgresPack()
         self._explicit_gateway = gateway
+        self._vault = vault
         self._cassettes = cassettes
         self.checkpointer = checkpointer if checkpointer is not None else MemorySaver()
         self.decisions = DecisionService(
@@ -101,8 +105,8 @@ class RunSupervisor:
             adr_dir=adr_dir,
         )
         self.contracts = ContractService(repo)
-        self.dispatcher = EventDispatcher(repo)
-        self.relay = EventRelay(repo, self.dispatcher)
+        self.dispatcher = relay._dispatcher if relay is not None else EventDispatcher(repo)
+        self.relay = relay if relay is not None else EventRelay(repo, self.dispatcher)
         self.task_executor = task_executor or _default_task_executor
         self.auto_execute_waves = auto_execute_waves
         self.parallel_scheduler = parallel_scheduler
@@ -115,6 +119,7 @@ class RunSupervisor:
             return self._explicit_gateway, False
         gw = ModelGateway(
             self.models_cfg,
+            vault=self._vault,
             data_policy=self.data_policy,
             cassettes=self._cassettes,
             run_budget=RunBudgetState(self.budget_cfg),
@@ -282,6 +287,15 @@ class RunSupervisor:
         tasks = await self.repo.list_tasks(run_id)
         if pending:
             status = "waiting_decision"
+            if run_rec.phase != "waiting_decision":
+                run_rec = await self.repo.update_run_phase(run_id, "waiting_decision")
+                await self.repo.emit_event(
+                    run_id=run_id,
+                    event_type="run.phase_changed",
+                    subject_id=run_id,
+                    payload={"run_id": run_id, "phase": "waiting_decision"},
+                )
+                await self.relay.flush_once()
         elif run_rec.phase == "done":
             status = "completed"
         else:
@@ -309,16 +323,20 @@ class RunSupervisor:
         pinned_testids: tuple[str, ...] | list[str] = (),
         pinned_testids_yaml: str | None = None,
         run_id: str | None = None,
+        existing_run_id: str | None = None,
     ) -> RunStateSummary:
-        """Create a run on Postgres Blackboard and advance `{run}:project` until pause or done."""
+        """Create (or attach to) a Blackboard run and advance `{run}:project` until pause/done."""
         slug = task_slug or app_name
-        run_rec = await self.repo.create_run(
-            project_id=app_name,
-            budget_usd=self.budget_cfg.per_run_usd,
-            data_policy=self.data_policy.model_dump(mode="json"),
-            run_id=run_id,
-            phase="planning",
-        )
+        if existing_run_id is not None:
+            run_rec = await self.repo.get_run(existing_run_id)
+        else:
+            run_rec = await self.repo.create_run(
+                project_id=app_name,
+                budget_usd=self.budget_cfg.per_run_usd,
+                data_policy=self.data_policy.model_dump(mode="json"),
+                run_id=run_id,
+                phase="planning",
+            )
         self._run_meta[run_rec.id] = {
             "task_slug": slug,
             "pinned_openapi": pinned_openapi,

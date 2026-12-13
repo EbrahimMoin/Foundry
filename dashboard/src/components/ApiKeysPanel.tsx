@@ -11,6 +11,7 @@ import {
   Terminal,
   Trash2,
 } from "lucide-react";
+import { isCloudBackendConfigured } from "../api";
 import type {
   ApiKeysStatusResponse,
   KeyModelsResponse,
@@ -68,6 +69,8 @@ export function ApiKeysPanel({
   );
 
   const keyProviders = catalog.filter((p) => p.id !== "openai_codex_cli");
+  const showOpenAiSubscription =
+    !isCloudBackendConfigured() && openAiSub?.available_in_current_mode !== false;
   const normalizedKeyPreview =
     keyName.trim().replace(/[\s-]+/g, "_").toUpperCase() || "API_KEY_1";
 
@@ -454,9 +457,10 @@ export function ApiKeysPanel({
         )}
       </section>
 
-      {/* OpenAI Subscription via Opt-In Single-Shot Official Codex CLI (A7-2) */}
-      <section
-        aria-label="OpenAI Subscription CLI"
+      {/* OpenAI Subscription via Opt-In Single-Shot Official Codex CLI (A7-2, local mode only) */}
+      {showOpenAiSubscription && (
+        <section
+          aria-label="OpenAI Subscription CLI"
         className="rounded-xl border p-3.5 space-y-3"
         style={{
           backgroundColor: "var(--bg-surface)",
@@ -601,7 +605,8 @@ export function ApiKeysPanel({
             </div>
           </div>
         )}
-      </section>
+        </section>
+      )}
     </div>
   );
 }

@@ -348,11 +348,14 @@ export interface ChatSessionSummary {
   ended_at: string | null;
 }
 
+export type ExecutionMode = "auto" | "plan_only" | "sandbox";
+
 export interface ChatRunCreatedResponse {
   run: RunRecord;
   chat: ChatSessionSummary;
   messages: MessageRecord[];
   agents: AgentRecord[];
+  orchestration_started?: boolean;
 }
 
 export type AgentLayer = 1 | 2 | 3;
@@ -445,6 +448,7 @@ export interface ModelProfileUpsertPayload {
 
 export interface OpenAISubscriptionStatus {
   enabled: boolean;
+  available_in_current_mode?: boolean;
   cli_installed: boolean;
   cli_path: string | null;
   cli_version: string | null;

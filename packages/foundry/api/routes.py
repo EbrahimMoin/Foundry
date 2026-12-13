@@ -45,6 +45,7 @@ from foundry.api.schemas import (
     RunAgentCreateRequest,
     RunControlResponse,
     RunDeleteResponse,
+    RunStartOrchestrationRequest,
     RuntimeSettingsResponse,
     TaskDetailResponse,
     TestConnectionRequest,
@@ -334,15 +335,23 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
         slot_to_agent_id[slot.id] = agent_rec.id
         registered_agents.append(agent_rec)
 
+    will_orchestrate = body.auto_start and st.orchestrator is not None
     layer_counts = {layer: sum(1 for s in enabled_slots if s.layer == layer) for layer in (1, 2, 3)}
     bound_keys = sorted({s.api_key_var for s in enabled_slots if s.api_key_var})
     key_summary = f" using bound key variable(s) {', '.join(bound_keys)}" if bound_keys else ""
+    next_note = (
+        "Starting Wave 1 -> Wave 2 contract-first orchestration now..."
+        if will_orchestrate
+        else (
+            "Orchestration is in planning mode — review agent hierarchy in the Agents tab or "
+            "send follow-up instructions below."
+        )
+    )
     reply_body = (
         f"Initialized run {run.id} for {project_slug} with {len(registered_agents)} active "
         f"agents across 3 layers (L1 orchestrators: {layer_counts[1]}, L2 domain leads: "
         f"{layer_counts[2]}, L3 implementers & verifiers: {layer_counts[3]}){key_summary}. "
-        f"Orchestration is in planning mode — review agent hierarchy in the Agents tab or "
-        f"send follow-up instructions below."
+        f"{next_note}"
     )
     orch_msg = await st.repo.post_message(
         thread_id=thread_id,
@@ -361,6 +370,7 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
             "title": title,
             "phase": run.phase,
             "agents_registered": len(registered_agents),
+            "orchestration_started": will_orchestrate,
         },
     )
     await st.repo.emit_event(
@@ -370,6 +380,26 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
         payload={"thread_id": thread_id, "message_id": orch_msg.id, "from_id": "orchestrator"},
     )
     await st.relay.flush_once()
+
+    orchestration_started = False
+    if will_orchestrate and st.orchestrator is not None:
+        try:
+            orchestration_started = await st.orchestrator.launch_run(
+                run.id,
+                user_id,
+                spec=cleaned_prompt,
+                app_name=project_slug,
+                task_slug=project_slug,
+                execution_mode=body.execution_mode,
+            )
+        except RuntimeError as exc:
+            await st.repo.post_message(
+                thread_id=thread_id,
+                from_id="orchestrator",
+                to_id="human",
+                body=f"Could not auto-start build queue: {exc}",
+            )
+            await st.relay.flush_once()
 
     summary = ChatSessionSummary(
         run_id=run.id,
@@ -387,6 +417,7 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
         chat=summary,
         messages=[human_msg, orch_msg],
         agents=registered_agents,
+        orchestration_started=orchestration_started,
     )
 
 
@@ -427,6 +458,9 @@ async def list_chats(request: Request) -> list[ChatSessionSummary]:
 async def delete_run(run_id: str, request: Request) -> RunDeleteResponse:
     st = _state(request)
     await _require_run_access(st, run_id, _current_user_id(request))
+    if st.orchestrator is not None:
+        await st.orchestrator.cancel_run(run_id)
+    await st.cleanup_preview_sandbox(run_id)
     try:
         await st.repo.delete_run(run_id)
     except NotFoundError as exc:
@@ -641,6 +675,44 @@ async def _transition_run(
     return RunControlResponse(run_id=updated.id, phase=updated.phase, ended_at=updated.ended_at)
 
 
+@api_router.post("/runs/{run_id}/start", response_model=RunControlResponse)
+async def start_run_orchestration(
+    run_id: str,
+    request: Request,
+    body: RunStartOrchestrationRequest | None = None,
+) -> RunControlResponse:
+    st = _state(request)
+    user_id = _current_user_id(request)
+    run = await _require_run_access(st, run_id, user_id)
+    if st.orchestrator is None:
+        raise HTTPException(status_code=503, detail="Live run orchestrator is not configured.")
+    msgs = await st.repo.list_messages(f"chat_{run_id}")
+    first_human = next((m.body for m in msgs if m.from_id == "human"), "")
+    spec = first_human or f"Build {run.project_id}"
+    exec_mode = body.execution_mode if body is not None else "auto"
+    try:
+        started = await st.orchestrator.launch_run(
+            run_id,
+            user_id,
+            spec=spec,
+            app_name=run.project_id,
+            task_slug=run.project_id,
+            execution_mode=exec_mode,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=429, detail=str(exc)) from exc
+    if started:
+        run = await st.repo.update_run_phase(run_id, "planning")
+        await st.repo.emit_event(
+            run_id=run_id,
+            event_type="run.started",
+            subject_id=run_id,
+            payload={"run_id": run_id, "phase": run.phase},
+        )
+        await st.relay.flush_once()
+    return RunControlResponse(run_id=run.id, phase=run.phase, ended_at=run.ended_at)
+
+
 @api_router.post("/runs/{run_id}/pause", response_model=RunControlResponse)
 async def pause_run(run_id: str, request: Request) -> RunControlResponse:
     return await _transition_run(request, run_id, "paused", "run.paused")
@@ -648,11 +720,35 @@ async def pause_run(run_id: str, request: Request) -> RunControlResponse:
 
 @api_router.post("/runs/{run_id}/resume", response_model=RunControlResponse)
 async def resume_run(run_id: str, request: Request) -> RunControlResponse:
-    return await _transition_run(request, run_id, "building", "run.resumed")
+    st = _state(request)
+    user_id = _current_user_id(request)
+    resp = await _transition_run(request, run_id, "building", "run.resumed")
+    if st.orchestrator is not None:
+        contracts = await st.repo.list_contracts(run_id)
+        decisions_list = await st.repo.list_decisions(run_id=run_id)
+        if contracts or decisions_list:
+            await st.orchestrator.resume_run(run_id, user_id)
+        else:
+            run = await st.repo.get_run(run_id)
+            msgs = await st.repo.list_messages(f"chat_{run_id}")
+            spec = next((m.body for m in msgs if m.from_id == "human"), f"Build {run.project_id}")
+            await st.orchestrator.launch_run(
+                run_id,
+                user_id,
+                spec=spec,
+                app_name=run.project_id,
+                task_slug=run.project_id,
+            )
+    return resp
 
 
 @api_router.post("/runs/{run_id}/stop", response_model=RunControlResponse)
 async def stop_run(run_id: str, request: Request) -> RunControlResponse:
+    st = _state(request)
+    await _require_run_access(st, run_id, _current_user_id(request))
+    if st.orchestrator is not None:
+        await st.orchestrator.cancel_run(run_id)
+    await st.cleanup_preview_sandbox(run_id)
     return await _transition_run(request, run_id, "stopped", "run.stopped", ended=True)
 
 
@@ -892,6 +988,10 @@ async def resolve_decision(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     await st.relay.flush_once()
+    if st.orchestrator is not None:
+        remaining = await st.repo.list_decisions(run_id=existing.run_id, status="pending")
+        if not remaining:
+            await st.orchestrator.resume_run(existing.run_id, _current_user_id(request))
     return resolved
 
 
@@ -1312,6 +1412,7 @@ async def _build_openai_subscription_status(
     if st.storage_mode == "db":
         return OpenAISubscriptionStatusResponse(
             enabled=False,
+            available_in_current_mode=False,
             cli_installed=False,
             cli_path=None,
             cli_version=None,
@@ -1328,6 +1429,7 @@ async def _build_openai_subscription_status(
     installed, cli_path, cli_version = await detect_codex_cli()
     return OpenAISubscriptionStatusResponse(
         enabled=bool(models_cfg.policies.allow_openai_subscription_cli),
+        available_in_current_mode=True,
         cli_installed=installed,
         cli_path=cli_path,
         cli_version=cli_version,
@@ -1357,6 +1459,14 @@ async def update_openai_subscription_status(
     request: Request,
 ) -> OpenAISubscriptionStatusResponse:
     st = _state(request)
+    if st.storage_mode == "db":
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "OpenAI Subscription (Codex CLI) is unavailable in Cloud Web mode (A7-2). "
+                "Add an official API key in API Keys or run Foundry Desktop/CLI locally."
+            ),
+        )
     user_id = _current_user_id(request)
     store = st.resolve_user_store()
     cfg = ensure_subscription_provider(await store.load_models(user_id))
@@ -1382,6 +1492,14 @@ async def test_settings_connection(
     model_id = body.model.strip()
 
     if body.auth_source == "openai_subscription":
+        if st.storage_mode == "db":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "OpenAI Subscription (Codex CLI) is unavailable in Cloud Web mode (A7-2). "
+                    "Test a saved API key instead."
+                ),
+            )
         if not is_model_compatible_with_provider("openai_codex_cli", model_id):
             raise HTTPException(
                 status_code=400,
@@ -1701,9 +1819,10 @@ async def delete_settings_agent(agent_id: str, request: Request) -> AgentRosterC
 def _prepare_preview_workspace(st: DaemonState, run: RunRecord) -> Path:
     """Create an isolated, .git-free workspace directory for launching a live preview sandbox."""
     ws_dir = Path(tempfile.mkdtemp(prefix=f"foundry-preview-{run.id}-"))
-    project_root = st.project_dir
-    if (project_root / "frontend").is_dir() or (project_root / "backend").is_dir():
-        sync_worktree_to_workspace(project_root, ws_dir)
+    orch_ws = st.orchestrator.get_run_workspace(run.id) if st.orchestrator is not None else None
+    source_root = orch_ws if orch_ws is not None else st.project_dir
+    if (source_root / "frontend").is_dir() or (source_root / "backend").is_dir():
+        sync_worktree_to_workspace(source_root, ws_dir)
     else:
         pack = get_stack_pack("fastapi-react-postgres")
         pack.scaffold(ws_dir, app_name=run.project_id or "foundry-app")

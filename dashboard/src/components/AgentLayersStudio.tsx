@@ -8,6 +8,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { isCloudBackendConfigured } from "../api";
 import type {
   AgentAuthSource,
   AgentLayer,
@@ -189,6 +190,8 @@ export function AgentLayersStudio({
   const profileEntries = models ? Object.entries(models.profiles) : [];
   const savedKeys = apiKeys?.keys ?? [];
   const diversity = models ? checkVerifierDiversity(models) : null;
+  const showOpenAiSub =
+    !isCloudBackendConfigured() && openAiSub?.available_in_current_mode !== false;
   const subModels = openAiSub?.models ?? ["gpt-5", "gpt-5-codex", "o4-mini", "gpt-4.1"];
 
   const modelsForKeyVar = (keyVar: string | null | undefined): string[] => {
@@ -600,8 +603,9 @@ export function AgentLayersStudio({
                                     {k.name} · {k.provider_label}
                                   </option>
                                 ))}
-                                {(openAiSub?.enabled ||
-                                  slot.auth_source === "openai_subscription") && (
+                                {showOpenAiSub &&
+                                  (openAiSub?.enabled ||
+                                    slot.auth_source === "openai_subscription") && (
                                   <option value="openai_subscription">
                                     OpenAI Subscription (Codex CLI)
                                   </option>
@@ -960,7 +964,7 @@ export function AgentLayersStudio({
                         {k.name} · {k.provider_label}
                       </option>
                     ))}
-                    {openAiSub?.enabled && (
+                    {showOpenAiSub && openAiSub?.enabled && (
                       <option value="openai_subscription">
                         OpenAI Subscription (Codex CLI)
                       </option>

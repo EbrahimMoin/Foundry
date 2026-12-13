@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Trash2,
 } from "lucide-react";
+import { isCloudBackendConfigured } from "../api";
 import type {
   ApiKeysStatusResponse,
   DataPolicyConfig,
@@ -87,6 +88,8 @@ export function ModelSwitcherPanel({
   const [refreshingModels, setRefreshingModels] = useState(false);
 
   const savedKeys = apiKeys?.keys ?? [];
+  const showOpenAiSub =
+    !isCloudBackendConfigured() && openAiSub?.available_in_current_mode !== false;
 
   const resolvedContext = useMemo(() => {
     if (authChoice.startsWith("key:")) {
@@ -395,7 +398,7 @@ export function ModelSwitcherPanel({
                     ))}
                   </optgroup>
                 )}
-                {openAiSub?.enabled && (
+                {showOpenAiSub && openAiSub?.enabled && (
                   <optgroup label="Subscription CLI (single-shot)">
                     <option value="openai_subscription">
                       OpenAI Subscription (Codex CLI)

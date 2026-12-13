@@ -203,6 +203,9 @@ class PreviewSandboxStartRequest(BaseModel):
     target: Literal["frontend", "backend"] = "frontend"
 
 
+ExecutionMode = Literal["auto", "plan_only", "sandbox"]
+
+
 class CreateRunRequest(BaseModel):
     """Create a fresh chat-first Foundry run (`POST /api/runs`)."""
 
@@ -211,6 +214,14 @@ class CreateRunRequest(BaseModel):
     project_id: str | None = None
     autonomy_preset: AutonomyPreset | None = None
     budget_usd: float | None = Field(default=None, ge=0.0)
+    auto_start: bool = True
+    execution_mode: ExecutionMode = "auto"
+
+
+class RunStartOrchestrationRequest(BaseModel):
+    """Explicitly trigger or restart Wave 1 -> Wave 2 orchestration on an existing run."""
+
+    execution_mode: ExecutionMode = "auto"
 
 
 class ChatSessionSummary(BaseModel):
@@ -234,6 +245,7 @@ class ChatRunCreatedResponse(BaseModel):
     chat: ChatSessionSummary
     messages: list[MessageRecord] = Field(default_factory=list)
     agents: list[AgentRecord] = Field(default_factory=list)
+    orchestration_started: bool = False
 
 
 class ChatMessageCreateRequest(BaseModel):
@@ -334,6 +346,7 @@ class OpenAISubscriptionStatusResponse(BaseModel):
     """Status and A7-2 compliance boundary of opt-in single-shot Codex CLI subscription mode."""
 
     enabled: bool
+    available_in_current_mode: bool = True
     cli_installed: bool
     cli_path: str | None = None
     cli_version: str | None = None

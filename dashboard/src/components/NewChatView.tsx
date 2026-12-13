@@ -12,6 +12,7 @@ interface NewChatViewProps {
     prompt: string;
     project_id?: string;
     autonomy_preset?: AutonomyConfig["preset"];
+    auto_start?: boolean;
   }) => Promise<void>;
 }
 
@@ -59,6 +60,7 @@ export function NewChatView({
   const [prompt, setPrompt] = useState("");
   const [projectName, setProjectName] = useState(defaultProjectName || "app");
   const [projectDirty, setProjectDirty] = useState(false);
+  const [autoStart, setAutoStart] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
@@ -82,6 +84,7 @@ export function NewChatView({
         prompt: cleaned,
         project_id: projectName.trim() || defaultProjectName || "app",
         autonomy_preset: autonomy?.preset,
+        auto_start: autoStart,
       });
       setPrompt("");
     } finally {
@@ -204,6 +207,43 @@ export function NewChatView({
                   L1:{l1Count} · L2:{l2Count} · L3:{l3Count}
                 </span>
               </button>
+
+              <div
+                className="inline-flex items-center rounded-lg border p-0.5 text-[11.5px]"
+                style={{
+                  backgroundColor: "var(--bg-canvas)",
+                  borderColor: "var(--border-hairline)",
+                }}
+                role="group"
+                aria-label="Run orchestration mode"
+              >
+                <button
+                  type="button"
+                  onClick={() => setAutoStart(true)}
+                  aria-pressed={autoStart}
+                  className="px-2 py-0.5 rounded-[5px] transition-colors"
+                  style={
+                    autoStart
+                      ? { backgroundColor: "var(--bg-active)", color: "var(--ink-primary)", fontWeight: 500 }
+                      : { color: "var(--ink-muted)" }
+                  }
+                >
+                  Full Build
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAutoStart(false)}
+                  aria-pressed={!autoStart}
+                  className="px-2 py-0.5 rounded-[5px] transition-colors"
+                  style={
+                    !autoStart
+                      ? { backgroundColor: "var(--bg-active)", color: "var(--ink-primary)", fontWeight: 500 }
+                      : { color: "var(--ink-muted)" }
+                  }
+                >
+                  Chat Only
+                </button>
+              </div>
             </div>
 
             <button

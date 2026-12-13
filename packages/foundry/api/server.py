@@ -9,6 +9,7 @@ from fastapi import FastAPI
 
 from foundry.api.app import create_app
 from foundry.api.auth import AuthProvider, ClerkJwtAuthProvider, LocalAuthProvider
+from foundry.api.orchestrator import RunOrchestrationService
 from foundry.api.state import DaemonState
 from foundry.api.user_store import DatabaseUserStore, UserConfigStore
 from foundry.blackboard import (
@@ -118,6 +119,8 @@ def create_cloud_app() -> FastAPI:
 
     raw_max_previews = os.environ.get("FOUNDRY_MAX_PREVIEW_SANDBOXES", "").strip()
     max_preview_sandboxes = int(raw_max_previews) if raw_max_previews.isdigit() else 4
+    raw_max_runs = os.environ.get("FOUNDRY_MAX_CONCURRENT_RUNS", "").strip()
+    max_concurrent_runs = int(raw_max_runs) if raw_max_runs.isdigit() else 4
 
     async def _on_startup() -> None:
         if auto_migrate:
@@ -143,7 +146,12 @@ def create_cloud_app() -> FastAPI:
         sandbox_provider=sandbox_provider,
         modal_app_name=modal_cfg.app_name,
         max_active_preview_sandboxes=max(1, max_preview_sandboxes),
+        checkpoint_dsn=unpooled_dsn,
         on_startup=_on_startup,
         on_shutdown=_on_shutdown,
+    )
+    state.orchestrator = RunOrchestrationService(
+        state,
+        max_concurrent_runs=max(1, max_concurrent_runs),
     )
     return create_app(state)

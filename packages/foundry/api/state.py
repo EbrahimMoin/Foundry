@@ -7,7 +7,7 @@ import shutil
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from foundry.api.auth import AuthProvider, LocalAuthProvider
 from foundry.api.user_store import LocalFileUserStore, UserConfigStore
@@ -17,6 +17,9 @@ from foundry.config.loader import CONFIG_DIR_DEFAULT
 from foundry.decisions.service import DecisionService
 from foundry.sandbox.factory import SandboxBackendName
 from foundry.sandbox.protocol import Sandbox, SandboxProvider
+
+if TYPE_CHECKING:
+    from foundry.api.orchestrator import RunOrchestrationService
 
 
 @dataclass
@@ -54,6 +57,8 @@ class DaemonState:
     active_preview_sandboxes: dict[str, Sandbox] = field(default_factory=dict)
     preview_workspace_dirs: dict[str, Path] = field(default_factory=dict)
     max_active_preview_sandboxes: int = 4
+    checkpoint_dsn: str | None = None
+    orchestrator: RunOrchestrationService | None = None
     on_startup: Callable[[], Awaitable[None]] | None = None
     on_shutdown: Callable[[], Awaitable[None]] | None = None
 

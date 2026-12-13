@@ -276,9 +276,17 @@ export function App({ accountSlot }: AppProps = {}) {
           ev.type.startsWith("task.") ||
           ev.type.startsWith("decision.") ||
           ev.type.startsWith("contract.") ||
+          ev.type.startsWith("wave.") ||
+          ev.type.startsWith("preview.") ||
           ev.type.startsWith("main.")
         ) {
           void loadRunData(selectedRunId);
+          if (ev.type.startsWith("run.") || ev.type.startsWith("wave.")) {
+            void Promise.all([api.listRuns(), api.listChats()]).then(([rList, cList]) => {
+              setRuns(rList);
+              setChats(cList);
+            }).catch(() => undefined);
+          }
         }
       },
       setWsConnected
@@ -300,6 +308,7 @@ export function App({ accountSlot }: AppProps = {}) {
     prompt: string;
     project_id?: string;
     autonomy_preset?: AutonomyConfig["preset"];
+    auto_start?: boolean;
   }) => {
     try {
       const created = await api.createRun(payload);
@@ -310,10 +319,21 @@ export function App({ accountSlot }: AppProps = {}) {
       setSelectedRunId(created.run.id);
       setSection("stream");
       setError(null);
-      announce("Started new Foundry chat run");
+      announce(
+        created.orchestration_started
+          ? "Started live Wave 1 to Wave 2 orchestration"
+          : "Started new Foundry chat run"
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleStartBuild = async () => {
+    if (!selectedRunId) return;
+    await api.startRunOrchestration(selectedRunId);
+    await refreshAll();
+    announce("Build orchestration started");
   };
 
   const handleDeleteChat = async (runId: string) => {
@@ -881,6 +901,13 @@ export function App({ accountSlot }: AppProps = {}) {
               demoMode={demoMode}
               onOpenSettings={() => openSettingsAt("general")}
               onOpenAgentsStudio={() => openInspector("agents")}
+              onStartBuild={handleStartBuild}
+              onResumeBuild={handleResume}
+              onOpenPreview={() => {
+                setWorkspaceInitialTab("preview");
+                setWorkspaceKey((k) => k + 1);
+                setSection("workspace");
+              }}
               onResolveDecision={handleResolveDecision}
               onOpenInspector={openInspector}
               onOpenWorkspaceTasks={() => {

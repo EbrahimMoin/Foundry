@@ -41,6 +41,8 @@ def create_app(state: DaemonState) -> FastAPI:
             if relay_task is not None:
                 with contextlib.suppress(asyncio.CancelledError):
                     await relay_task
+            if state.orchestrator is not None:
+                await state.orchestrator.shutdown()
             await state.cleanup_preview_sandboxes()
             if state.on_shutdown is not None:
                 await state.on_shutdown()

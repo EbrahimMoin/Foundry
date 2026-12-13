@@ -1198,6 +1198,7 @@ export const DEFAULT_PROVIDER_CATALOG: ProviderCatalogEntry[] = [
 
 export const INITIAL_MOCK_OPENAI_SUBSCRIPTION: OpenAISubscriptionStatus = {
   enabled: false,
+  available_in_current_mode: true,
   cli_installed: false,
   cli_path: null,
   cli_version: null,

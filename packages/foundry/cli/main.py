@@ -19,6 +19,7 @@ from rich.table import Table
 
 from foundry.agents.single import ReplayMockSandboxProvider, SingleAgentRunner
 from foundry.api import DaemonState, create_app
+from foundry.api.orchestrator import RunOrchestrationService
 from foundry.api.user_store import DatabaseUserStore
 from foundry.blackboard import (
     BlackboardDB,
@@ -1271,7 +1272,9 @@ def serve(
             sandbox_provider_name=sandbox_backend,
             sandbox_provider=active_sandbox_provider,
             modal_app_name=modal_cfg.app_name if sandbox_backend == "modal" else None,
+            checkpoint_dsn=listen_dsn,
         )
+        daemon_state.orchestrator = RunOrchestrationService(daemon_state)
         fastapi_app = create_app(daemon_state)
         console.print(
             f"[green]Foundry Daemon listening at[/green] http://{bind_host}:{bind_port} "

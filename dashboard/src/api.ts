@@ -46,6 +46,7 @@ import type {
   CostsSummaryResponse,
   DataPolicyConfig,
   DecisionRecord,
+  ExecutionMode,
   KeyModelsResponse,
   MessageRecord,
   MetricsSummaryResponse,
@@ -361,6 +362,8 @@ export const api = {
     project_id?: string;
     autonomy_preset?: AutonomyConfig["preset"];
     budget_usd?: number;
+    auto_start?: boolean;
+    execution_mode?: ExecutionMode;
   }) =>
     request<ChatRunCreatedResponse>(
       "/api/runs",
@@ -434,7 +437,25 @@ export const api = {
         mockStore.decisions[runId] = [];
         mockStore.notes[runId] = [];
         mockStore.recomputeMetrics(runId);
-        return { run, chat: summary, messages: msgs, agents };
+        return { run, chat: summary, messages: msgs, agents, orchestration_started: Boolean(payload.auto_start ?? true) };
+      }
+    ),
+
+  startRunOrchestration: (runId: string, executionMode: ExecutionMode = "auto") =>
+    request<{ run_id: string; phase: string }>(
+      `/api/runs/${runId}/start`,
+      {
+        method: "POST",
+        body: JSON.stringify({ execution_mode: executionMode }),
+      },
+      () => {
+        const run = mockStore.runs.find((r) => r.id === runId);
+        if (run) {
+          run.phase = "planning";
+          mockStore.recomputeMetrics(runId);
+          mockStore.emitEvent(runId, "run.started", runId, { run_id: runId, phase: "planning" });
+        }
+        return { run_id: runId, phase: "planning" };
       }
     ),
 
