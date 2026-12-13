@@ -484,3 +484,66 @@ export interface AuthUserRecord {
   name: string | null;
   auth_mode: "local" | "clerk";
 }
+
+export interface WorkspaceFileEntry {
+  path: string;
+  size: number;
+  sha256: string;
+  language: string;
+  is_binary: boolean;
+}
+
+export interface WorkspaceFilesResponse {
+  run_id: string;
+  source: "live" | "snapshot" | "empty";
+  head_sha: string | null;
+  base_sha: string | null;
+  file_count: number;
+  total_bytes: number;
+  updated_at: string | null;
+  files: WorkspaceFileEntry[];
+}
+
+export interface WorkspaceFileContentResponse {
+  run_id: string;
+  path: string;
+  size: number;
+  language: string;
+  is_binary: boolean;
+  truncated: boolean;
+  content: string;
+}
+
+export interface WorkspaceFileDiff {
+  path: string;
+  status: "added" | "modified" | "deleted";
+  additions: number;
+  deletions: number;
+  patch: string;
+}
+
+export interface WorkspaceDiffResponse {
+  run_id: string;
+  base_sha: string | null;
+  head_sha: string | null;
+  files: WorkspaceFileDiff[];
+}
+
+export interface GitHubExportRequest {
+  owner: string;
+  repo: string;
+  branch?: string;
+  commit_message?: string;
+  create_repo?: boolean;
+  private?: boolean;
+  github_token?: string | null;
+  token_key_var?: string | null;
+}
+
+export interface GitHubExportResponse {
+  run_id: string;
+  repo_url: string;
+  branch: string;
+  commit_sha: string;
+  files_pushed: number;
+}

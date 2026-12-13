@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
@@ -45,6 +46,8 @@ from foundry.blackboard.models import (
     ReservationConflict,
     RunRecord,
     RunRow,
+    RunWorkspaceRow,
+    RunWorkspaceSnapshotRecord,
     TaskDependencyRow,
     TaskRecord,
     TaskRow,
@@ -286,6 +289,20 @@ def _to_encrypted_api_key_dto(row: UserApiKeyRow) -> EncryptedApiKeyRecord:
         ciphertext=row.ciphertext,
         key_version=int(row.key_version),
         created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
+def _to_workspace_snapshot_dto(row: RunWorkspaceRow) -> RunWorkspaceSnapshotRecord:
+    return RunWorkspaceSnapshotRecord(
+        run_id=row.run_id,
+        base_sha=row.base_sha,
+        head_sha=row.head_sha,
+        file_count=int(row.file_count),
+        archive_bytes=int(row.archive_bytes),
+        archive_gzip_b64=base64.b64encode(bytes(row.archive_gzip)).decode("ascii"),
+        manifest=list(row.manifest_json or []),
+        diff_summary=list(row.diff_summary_json or []),
         updated_at=row.updated_at,
     )
 
@@ -693,6 +710,19 @@ class BlackboardRepository(Protocol):
 
     async def delete_user_api_key(self, user_id: str, key_name: str) -> bool: ...
 
+    async def save_workspace_snapshot(
+        self,
+        *,
+        run_id: str,
+        archive_gzip: bytes,
+        manifest: Sequence[dict[str, Any]],
+        diff_summary: Sequence[dict[str, Any]] = (),
+        base_sha: str | None = None,
+        head_sha: str | None = None,
+    ) -> RunWorkspaceSnapshotRecord: ...
+
+    async def get_workspace_snapshot(self, run_id: str) -> RunWorkspaceSnapshotRecord | None: ...
+
 
 class PostgresBlackboardRepository:
     """Async SQLAlchemy 2 + asyncpg Blackboard repository with transactional outbox."""
@@ -815,6 +845,7 @@ class PostgresBlackboardRepository:
             await s.execute(delete(FeatureRow).where(FeatureRow.run_id == run_id))
             await s.execute(delete(LlmCallRow).where(LlmCallRow.run_id == run_id))
             await s.execute(delete(EventRow).where(EventRow.run_id == run_id))
+            await s.execute(delete(RunWorkspaceRow).where(RunWorkspaceRow.run_id == run_id))
             await s.execute(delete(RunRow).where(RunRow.id == run_id))
 
     async def update_run_phase(
@@ -2251,6 +2282,56 @@ class PostgresBlackboardRepository:
             )
             return _rowcount(res) > 0
 
+    async def save_workspace_snapshot(
+        self,
+        *,
+        run_id: str,
+        archive_gzip: bytes,
+        manifest: Sequence[dict[str, Any]],
+        diff_summary: Sequence[dict[str, Any]] = (),
+        base_sha: str | None = None,
+        head_sha: str | None = None,
+    ) -> RunWorkspaceSnapshotRecord:
+        async with self._db.session_factory() as s, s.begin():
+            now = datetime.now(UTC)
+            manifest_list = [dict(item) for item in manifest]
+            diff_list = [dict(item) for item in diff_summary]
+            stmt = (
+                pg_insert(RunWorkspaceRow)
+                .values(
+                    run_id=run_id,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    file_count=len(manifest_list),
+                    archive_bytes=len(archive_gzip),
+                    archive_gzip=archive_gzip,
+                    manifest_json=manifest_list,
+                    diff_summary_json=diff_list,
+                    updated_at=now,
+                )
+                .on_conflict_do_update(
+                    index_elements=["run_id"],
+                    set_={
+                        "base_sha": base_sha,
+                        "head_sha": head_sha,
+                        "file_count": len(manifest_list),
+                        "archive_bytes": len(archive_gzip),
+                        "archive_gzip": archive_gzip,
+                        "manifest_json": manifest_list,
+                        "diff_summary_json": diff_list,
+                        "updated_at": now,
+                    },
+                )
+                .returning(RunWorkspaceRow)
+            )
+            row = (await s.scalars(stmt)).one()
+            return _to_workspace_snapshot_dto(row)
+
+    async def get_workspace_snapshot(self, run_id: str) -> RunWorkspaceSnapshotRecord | None:
+        async with self._db.session_factory() as s:
+            row = await s.get(RunWorkspaceRow, run_id)
+            return _to_workspace_snapshot_dto(row) if row is not None else None
+
 
 class InMemoryBlackboardRepository:
     """In-memory BlackboardRepository preserving optimistic locking & monotonic publish_seq."""
@@ -2282,6 +2363,7 @@ class InMemoryBlackboardRepository:
         self._next_llm_id = 1
         self._user_settings: dict[str, UserSettingsRecord] = {}
         self._user_api_keys: dict[tuple[str, str], EncryptedApiKeyRecord] = {}
+        self._run_workspaces: dict[str, RunWorkspaceSnapshotRecord] = {}
         self._on_change_callbacks: list[Any] = []
 
     def _save_hook(self) -> None:
@@ -2412,6 +2494,7 @@ class InMemoryBlackboardRepository:
             self._notes = [n for n in self._notes if n.run_id != run_id]
             self._llm_calls = [c for c in self._llm_calls if c.run_id != run_id]
             self._events = [e for e in self._events if e.run_id != run_id]
+            self._run_workspaces.pop(run_id, None)
             self._save_hook()
 
     async def update_run_phase(
@@ -3550,6 +3633,39 @@ class InMemoryBlackboardRepository:
             self._save_hook()
             return True
 
+    async def save_workspace_snapshot(
+        self,
+        *,
+        run_id: str,
+        archive_gzip: bytes,
+        manifest: Sequence[dict[str, Any]],
+        diff_summary: Sequence[dict[str, Any]] = (),
+        base_sha: str | None = None,
+        head_sha: str | None = None,
+    ) -> RunWorkspaceSnapshotRecord:
+        async with self._lock:
+            if run_id not in self._runs:
+                raise NotFoundError(f"Run not found: {run_id}")
+            manifest_list = [dict(item) for item in manifest]
+            diff_list = [dict(item) for item in diff_summary]
+            rec = RunWorkspaceSnapshotRecord(
+                run_id=run_id,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                file_count=len(manifest_list),
+                archive_bytes=len(archive_gzip),
+                archive_gzip_b64=base64.b64encode(archive_gzip).decode("ascii"),
+                manifest=manifest_list,
+                diff_summary=diff_list,
+                updated_at=datetime.now(UTC),
+            )
+            self._run_workspaces[run_id] = rec
+            self._save_hook()
+            return rec
+
+    async def get_workspace_snapshot(self, run_id: str) -> RunWorkspaceSnapshotRecord | None:
+        return self._run_workspaces.get(run_id)
+
 
 class JsonFileBlackboardRepository(InMemoryBlackboardRepository):
     """Disk-persisted Blackboard repository for stateless CLI tests without Postgres."""
@@ -3614,6 +3730,10 @@ class JsonFileBlackboardRepository(InMemoryBlackboardRepository):
             (k.split("::", 1)[0], k.split("::", 1)[1]): EncryptedApiKeyRecord.model_validate(val)
             for k, val in raw.get("user_api_keys", {}).items()
         }
+        self._run_workspaces = {
+            rid: RunWorkspaceSnapshotRecord.model_validate(val)
+            for rid, val in raw.get("run_workspaces", {}).items()
+        }
 
     def _save_hook(self) -> None:
         payload = {
@@ -3659,6 +3779,9 @@ class JsonFileBlackboardRepository(InMemoryBlackboardRepository):
             "user_api_keys": {
                 f"{uid}::{kname}": rec.model_dump(mode="json")
                 for (uid, kname), rec in self._user_api_keys.items()
+            },
+            "run_workspaces": {
+                rid: rec.model_dump(mode="json") for rid, rec in self._run_workspaces.items()
             },
         }
         self._state_file.parent.mkdir(parents=True, exist_ok=True)

@@ -19,6 +19,8 @@ import {
   INITIAL_MOCK_ROSTER,
   INITIAL_MOCK_RUNS,
   INITIAL_MOCK_RUNTIME_SETTINGS,
+  INITIAL_MOCK_WORKSPACE_DIFFS,
+  INITIAL_MOCK_WORKSPACE_FILES,
   MOCK_CONTRACT_VERSIONS,
   MOCK_PROJECTS,
   MOCK_TASK_WRITE_SETS,
@@ -47,6 +49,8 @@ import type {
   DataPolicyConfig,
   DecisionRecord,
   ExecutionMode,
+  GitHubExportRequest,
+  GitHubExportResponse,
   KeyModelsResponse,
   MessageRecord,
   MetricsSummaryResponse,
@@ -65,6 +69,9 @@ import type {
   TaskDetailResponse,
   TaskRecord,
   TestConnectionResponse,
+  WorkspaceDiffResponse,
+  WorkspaceFileContentResponse,
+  WorkspaceFilesResponse,
   WriteReservationRecord,
 } from "./types";
 import { normalizeProfileKey } from "./utils/foundryMetrics";
@@ -96,6 +103,10 @@ class MockFoundryStore {
   previews = structuredClone(INITIAL_MOCK_PREVIEWS);
   catalog: ProviderCatalogEntry[] = structuredClone(DEFAULT_PROVIDER_CATALOG);
   openAiSub: OpenAISubscriptionStatus = structuredClone(INITIAL_MOCK_OPENAI_SUBSCRIPTION);
+  workspaceFiles: Record<string, Record<string, string>> = structuredClone(
+    INITIAL_MOCK_WORKSPACE_FILES
+  );
+  workspaceDiffs = structuredClone(INITIAL_MOCK_WORKSPACE_DIFFS);
 
   private listeners = new Map<string, Set<(ev: BlackboardEvent) => void>>();
 
@@ -1310,6 +1321,148 @@ export const api = {
         }
         return stopped;
       }
+    ),
+
+  listRunFiles: (runId: string) =>
+    request<WorkspaceFilesResponse>(
+      `/api/runs/${runId}/files`,
+      undefined,
+      () => {
+        const filesMap = mockStore.workspaceFiles[runId] ?? {};
+        const paths = Object.keys(filesMap).sort();
+        const entries = paths.map((p) => {
+          const content = filesMap[p] ?? "";
+          const ext = p.split(".").pop()?.toLowerCase() ?? "txt";
+          const lang =
+            ext === "py"
+              ? "python"
+              : ext === "tsx"
+                ? "tsx"
+                : ext === "ts"
+                  ? "typescript"
+                  : ext === "yaml" || ext === "yml"
+                    ? "yaml"
+                    : "text";
+          return {
+            path: p,
+            size: content.length,
+            sha256: "demo",
+            language: lang,
+            is_binary: false,
+          };
+        });
+        return {
+          run_id: runId,
+          source: entries.length > 0 ? "snapshot" : "empty",
+          head_sha: entries.length > 0 ? "demohead1" : null,
+          base_sha: entries.length > 0 ? "demobase0" : null,
+          file_count: entries.length,
+          total_bytes: entries.reduce((acc, item) => acc + item.size, 0),
+          updated_at: new Date().toISOString(),
+          files: entries,
+        };
+      }
+    ),
+
+  getRunFileContent: (runId: string, path: string) =>
+    request<WorkspaceFileContentResponse>(
+      `/api/runs/${runId}/files/content?path=${encodeURIComponent(path)}`,
+      undefined,
+      () => {
+        const filesMap = mockStore.workspaceFiles[runId] ?? {};
+        const content = filesMap[path];
+        if (content === undefined) {
+          throw new Error(`File not found in demo workspace: ${path}`);
+        }
+        const ext = path.split(".").pop()?.toLowerCase() ?? "txt";
+        return {
+          run_id: runId,
+          path,
+          size: content.length,
+          language: ext === "py" ? "python" : ext === "tsx" ? "tsx" : ext === "yaml" ? "yaml" : "text",
+          is_binary: false,
+          truncated: false,
+          content,
+        };
+      }
+    ),
+
+  getRunDiff: (runId: string) =>
+    request<WorkspaceDiffResponse>(
+      `/api/runs/${runId}/diff`,
+      undefined,
+      () => ({
+        run_id: runId,
+        base_sha: "demobase0",
+        head_sha: "demohead1",
+        files: mockStore.workspaceDiffs[runId] ?? [],
+      })
+    ),
+
+  downloadRunZip: async (runId: string): Promise<void> => {
+    if (isDemoMode()) {
+      const filesMap = mockStore.workspaceFiles[runId] ?? {};
+      const bundle = Object.entries(filesMap)
+        .map(([k, v]) => `=== ${k} ===\n${v}`)
+        .join("\n\n");
+      const blob = new Blob([bundle || "Demo Foundry workspace"], { type: "text/plain" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `foundry-demo-${runId}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return;
+    }
+
+    const authHeaders = await resolveBearerHeader();
+    const res = await fetch(apiUrl(`/api/runs/${runId}/export.zip`), {
+      headers: { ...authHeaders },
+    });
+    if (!res.ok) {
+      let detail = `${res.status} ${res.statusText}`;
+      try {
+        const ct = res.headers.get("content-type") ?? "";
+        if (ct.includes("application/json")) {
+          const errJson = (await res.json()) as { detail?: string };
+          if (errJson.detail) detail = errJson.detail;
+        }
+      } catch {
+        // ignore JSON parse fallback
+      }
+      throw new Error(detail);
+    }
+
+    const blob = await res.blob();
+    const cd = res.headers.get("content-disposition") ?? "";
+    const match = /filename="?([^";]+)"?/i.exec(cd);
+    const filename = match?.[1] ?? `foundry-${runId}.zip`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
+  exportRunToGitHub: (runId: string, payload: GitHubExportRequest) =>
+    request<GitHubExportResponse>(
+      `/api/runs/${runId}/export/github`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      () => ({
+        run_id: runId,
+        repo_url: `https://github.com/${payload.owner}/${payload.repo}`,
+        branch: payload.branch ?? "main",
+        commit_sha: "demo9876543210",
+        files_pushed: Object.keys(mockStore.workspaceFiles[runId] ?? {}).length,
+      })
     ),
 };
 

@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import re
 import tempfile
 from collections import defaultdict
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from ulid import ULID
 
 from foundry.api.auth import AuthUser
+from foundry.api.github_export import (
+    GitHubExportError,
+    SecretScanBlockedError,
+    push_workspace_to_github,
+)
 from foundry.api.schemas import (
     AgentSlotCreateRequest,
     AgentSlotUpdateRequest,
@@ -28,6 +34,8 @@ from foundry.api.schemas import (
     DataPolicyUpdate,
     DecisionResolveRequest,
     FeatureMetricsSummary,
+    GitHubExportRequest,
+    GitHubExportResponse,
     KeyModelsResponse,
     MetricsSummaryResponse,
     ModelAssignmentsUpdate,
@@ -51,9 +59,26 @@ from foundry.api.schemas import (
     TestConnectionRequest,
     TestConnectionResponse,
     VaultUnlockRequest,
+    WorkspaceDiffResponse,
+    WorkspaceFileContentResponse,
+    WorkspaceFileDiff,
+    WorkspaceFileEntry,
+    WorkspaceFilesResponse,
 )
 from foundry.api.state import DaemonState
 from foundry.api.user_store import UserConfigStore, provider_label
+from foundry.api.workspace_export import (
+    build_zip_from_dir,
+    build_zip_from_snapshot,
+    collect_files_from_dir,
+    collect_files_from_snapshot,
+    detect_language,
+    hydrate_snapshot_to_dir,
+    list_workspace_files_from_dir,
+    parse_unified_diff,
+    read_workspace_file_from_dir,
+    read_workspace_file_from_snapshot,
+)
 from foundry.blackboard.models import (
     AgentRecord,
     ContractRecord,
@@ -104,7 +129,10 @@ from foundry.sandbox import (
     is_modal_configured,
     sync_worktree_to_workspace,
 )
+from foundry.sandbox.factory import sandbox_db_env
+from foundry.security.hardened_git import GitError, HardenedGit
 from foundry.security.vault import VaultError
+from foundry.security.workspace_guard import WorkspaceViolationError, normalize_repo_path
 from foundry.stack_packs import get_stack_pack
 
 api_router = APIRouter(prefix="/api", tags=["daemon"])
@@ -1816,13 +1844,23 @@ async def delete_settings_agent(agent_id: str, request: Request) -> AgentRosterC
     return updated
 
 
-def _prepare_preview_workspace(st: DaemonState, run: RunRecord) -> Path:
+async def _prepare_preview_workspace(st: DaemonState, run: RunRecord) -> Path:
     """Create an isolated, .git-free workspace directory for launching a live preview sandbox."""
     ws_dir = Path(tempfile.mkdtemp(prefix=f"foundry-preview-{run.id}-"))
     orch_ws = st.orchestrator.get_run_workspace(run.id) if st.orchestrator is not None else None
-    source_root = orch_ws if orch_ws is not None else st.project_dir
-    if (source_root / "frontend").is_dir() or (source_root / "backend").is_dir():
-        sync_worktree_to_workspace(source_root, ws_dir)
+    if orch_ws is not None and ((orch_ws / "frontend").is_dir() or (orch_ws / "backend").is_dir()):
+        sync_worktree_to_workspace(orch_ws, ws_dir)
+        return ws_dir
+
+    snapshot = await st.repo.get_workspace_snapshot(run.id)
+    if snapshot is not None:
+        hydrate_snapshot_to_dir(snapshot, ws_dir)
+        return ws_dir
+
+    if st.storage_mode != "db" and (
+        (st.project_dir / "frontend").is_dir() or (st.project_dir / "backend").is_dir()
+    ):
+        sync_worktree_to_workspace(st.project_dir, ws_dir)
     else:
         pack = get_stack_pack("fastapi-react-postgres")
         pack.scaffold(ws_dir, app_name=run.project_id or "foundry-app")
@@ -1968,16 +2006,17 @@ async def start_sandbox_preview(
             ),
         )
 
-    ws_dir = _prepare_preview_workspace(st, run)
+    ws_dir = await _prepare_preview_workspace(st, run)
     st.preview_workspace_dirs[run_id] = ws_dir
     pack = get_stack_pack("fastapi-react-postgres")
+    db_env = sandbox_db_env()
     try:
         if isinstance(provider, ModalSandboxProvider):
             sbx = await provider.create(
                 f"preview_{run_id}",
                 pack.sandbox_image,
                 ws_dir,
-                {},
+                db_env,
                 preview_ports=[body.port],
                 allow_network=False,
             )
@@ -1986,7 +2025,7 @@ async def start_sandbox_preview(
                 f"preview_{run_id}",
                 pack.sandbox_image,
                 ws_dir,
-                {},
+                db_env,
             )
         port, url = await provider.start_preview_server(
             sbx,
@@ -2049,3 +2088,222 @@ async def stop_sandbox_preview(run_id: str, request: Request) -> PreviewUrlRespo
         available=False,
         provider=st.sandbox_provider_name,
     )
+
+
+@api_router.get("/runs/{run_id}/files", response_model=WorkspaceFilesResponse)
+async def list_run_workspace_files(run_id: str, request: Request) -> WorkspaceFilesResponse:
+    st = _state(request)
+    await _require_run_access(st, run_id, _current_user_id(request))
+    orch_ws = st.orchestrator.get_run_workspace(run_id) if st.orchestrator is not None else None
+    snapshot = await st.repo.get_workspace_snapshot(run_id)
+
+    if orch_ws is not None and orch_ws.is_dir():
+        raw_files = list_workspace_files_from_dir(orch_ws)
+        files = [WorkspaceFileEntry.model_validate(item) for item in raw_files]
+        return WorkspaceFilesResponse(
+            run_id=run_id,
+            source="live",
+            head_sha=snapshot.head_sha if snapshot else None,
+            base_sha=snapshot.base_sha if snapshot else None,
+            file_count=len(files),
+            total_bytes=sum(f.size for f in files),
+            updated_at=snapshot.updated_at if snapshot else None,
+            files=files,
+        )
+
+    if snapshot is not None:
+        files = [WorkspaceFileEntry.model_validate(item) for item in snapshot.manifest]
+        return WorkspaceFilesResponse(
+            run_id=run_id,
+            source="snapshot",
+            head_sha=snapshot.head_sha,
+            base_sha=snapshot.base_sha,
+            file_count=len(files),
+            total_bytes=sum(f.size for f in files),
+            updated_at=snapshot.updated_at,
+            files=files,
+        )
+
+    return WorkspaceFilesResponse(run_id=run_id, source="empty")
+
+
+@api_router.get("/runs/{run_id}/files/content", response_model=WorkspaceFileContentResponse)
+async def get_run_workspace_file_content(
+    run_id: str,
+    path: Annotated[str, Query(min_length=1)],
+    request: Request,
+) -> WorkspaceFileContentResponse:
+    st = _state(request)
+    await _require_run_access(st, run_id, _current_user_id(request))
+
+    try:
+        norm = normalize_repo_path(path)
+    except WorkspaceViolationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    orch_ws = st.orchestrator.get_run_workspace(run_id) if st.orchestrator is not None else None
+    snapshot = await st.repo.get_workspace_snapshot(run_id)
+
+    try:
+        if orch_ws is not None and orch_ws.is_dir():
+            content, size, is_binary, truncated = read_workspace_file_from_dir(orch_ws, norm)
+        elif snapshot is not None:
+            content, size, is_binary, truncated = read_workspace_file_from_snapshot(snapshot, norm)
+        else:
+            raise HTTPException(status_code=404, detail="No workspace files generated for run yet.")
+    except WorkspaceViolationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return WorkspaceFileContentResponse(
+        run_id=run_id,
+        path=norm,
+        size=size,
+        language=detect_language(norm),
+        is_binary=is_binary,
+        truncated=truncated,
+        content=content,
+    )
+
+
+@api_router.get("/runs/{run_id}/diff", response_model=WorkspaceDiffResponse)
+async def get_run_workspace_diff(run_id: str, request: Request) -> WorkspaceDiffResponse:
+    st = _state(request)
+    await _require_run_access(st, run_id, _current_user_id(request))
+    orch_ws = st.orchestrator.get_run_workspace(run_id) if st.orchestrator is not None else None
+    snapshot = await st.repo.get_workspace_snapshot(run_id)
+
+    if orch_ws is not None and (orch_ws / ".git").exists():
+        base_sha = snapshot.base_sha if snapshot else None
+        git = HardenedGit()
+        try:
+            head_sha = await git.head_sha(orch_ws, "HEAD")
+            raw_diff = (
+                await git.diff(orch_ws, base_sha) if base_sha and base_sha != head_sha else ""
+            )
+            parsed = parse_unified_diff(raw_diff)
+            diffs = [WorkspaceFileDiff.model_validate(item) for item in parsed]
+            if diffs or not snapshot:
+                return WorkspaceDiffResponse(
+                    run_id=run_id,
+                    base_sha=base_sha,
+                    head_sha=head_sha,
+                    files=diffs,
+                )
+        except (GitError, WorkspaceViolationError):
+            pass
+
+    if snapshot is not None:
+        return WorkspaceDiffResponse(
+            run_id=run_id,
+            base_sha=snapshot.base_sha,
+            head_sha=snapshot.head_sha,
+            files=[WorkspaceFileDiff.model_validate(item) for item in snapshot.diff_summary],
+        )
+
+    return WorkspaceDiffResponse(run_id=run_id)
+
+
+@api_router.get("/runs/{run_id}/export.zip")
+async def download_run_workspace_zip(run_id: str, request: Request) -> Response:
+    st = _state(request)
+    run = await _require_run_access(st, run_id, _current_user_id(request))
+    orch_ws = st.orchestrator.get_run_workspace(run_id) if st.orchestrator is not None else None
+    snapshot = await st.repo.get_workspace_snapshot(run_id)
+
+    if orch_ws is not None and orch_ws.is_dir():
+        zip_bytes = build_zip_from_dir(orch_ws)
+    elif snapshot is not None:
+        zip_bytes = build_zip_from_snapshot(snapshot)
+    else:
+        raise HTTPException(status_code=404, detail="No workspace files available to download.")
+
+    if not zip_bytes:
+        raise HTTPException(status_code=404, detail="Workspace contains no exportable files.")
+
+    safe_slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", run.project_id or "foundry-app").strip("-")
+    filename = f"{safe_slug or 'foundry-app'}-{run_id}.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@api_router.post("/runs/{run_id}/export/github", response_model=GitHubExportResponse)
+async def export_run_workspace_to_github(
+    run_id: str,
+    body: GitHubExportRequest,
+    request: Request,
+) -> GitHubExportResponse:
+    st = _state(request)
+    user_id = _current_user_id(request)
+    await _require_run_access(st, run_id, user_id)
+
+    orch_ws = st.orchestrator.get_run_workspace(run_id) if st.orchestrator is not None else None
+    snapshot = await st.repo.get_workspace_snapshot(run_id)
+    if orch_ws is not None and orch_ws.is_dir():
+        files = collect_files_from_dir(orch_ws)
+    elif snapshot is not None:
+        files = collect_files_from_snapshot(snapshot)
+    else:
+        raise HTTPException(status_code=404, detail="No workspace files available to export.")
+
+    token = ""
+    if body.token_key_var:
+        try:
+            norm_key = normalize_api_key_var_name(body.token_key_var)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        store = st.resolve_user_store()
+        registry = await store.load_keys_registry(user_id)
+        key_entry = next((k for k in registry.keys if k.name == norm_key), None)
+        if key_entry is None:
+            raise HTTPException(status_code=400, detail=f"Unknown API key variable '{norm_key}'")
+        try:
+            reader = await store.build_secret_reader(user_id)
+            token = (reader.get_secret(key_entry.key_ref, allow_env_fallback=False) or "").strip()
+        except VaultError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    elif body.github_token:
+        token = body.github_token.strip()
+
+    if not token:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide a GitHub personal access token or select a saved token variable.",
+        )
+
+    try:
+        receipt = await push_workspace_to_github(
+            files=files,
+            owner=body.owner,
+            repo=body.repo,
+            token=token,
+            branch=body.branch,
+            commit_message=body.commit_message,
+            create_repo=body.create_repo,
+            private=body.private,
+        )
+    except SecretScanBlockedError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except GitHubExportError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    await st.repo.emit_event(
+        run_id=run_id,
+        event_type="workspace.exported",
+        subject_id=run_id,
+        payload={
+            "target": "github",
+            "repo_url": receipt["repo_url"],
+            "branch": receipt["branch"],
+            "commit_sha": receipt["commit_sha"],
+            "files_pushed": receipt["files_pushed"],
+        },
+    )
+    await st.relay.flush_once()
+    return GitHubExportResponse(run_id=run_id, **receipt)

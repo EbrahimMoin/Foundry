@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ArrowRight, CheckCircle2, Circle, Lock } from "lucide-react";
 import { AgentLayersStudio } from "./AgentLayersStudio";
+import { CodeExplorerPanel } from "./CodeExplorerPanel";
 import { ContractsPanel } from "./ContractsPanel";
 import { PreviewPanel } from "./PreviewPanel";
 import { TasksPanel } from "./TasksPanel";
@@ -20,11 +21,12 @@ import type {
   WriteReservationRecord,
 } from "../types";
 
-export type WorkspaceTab = "overview" | "tasks" | "contracts" | "agents" | "preview";
+export type WorkspaceTab = "overview" | "tasks" | "contracts" | "code" | "agents" | "preview";
 
 interface WorkspaceHubProps {
   initialTab?: WorkspaceTab;
   runId: string | null;
+  refreshSignal?: number;
   tasks: TaskRecord[];
   reservations: WriteReservationRecord[];
   contracts: ContractRecord[];
@@ -79,6 +81,7 @@ interface WorkspaceHubProps {
 export function WorkspaceHub({
   initialTab = "overview",
   runId,
+  refreshSignal = 0,
   tasks,
   reservations,
   contracts,
@@ -110,6 +113,7 @@ export function WorkspaceHub({
     { key: "overview", label: "Top" },
     { key: "tasks", label: `Tasks (${tasks.length})` },
     { key: "contracts", label: `Contracts (${contracts.length})` },
+    { key: "code", label: "Code" },
     {
       key: "agents",
       label: `Agents (${roster?.agents.filter((a) => a.enabled).length ?? activeRunAgentCount})`,
@@ -359,6 +363,14 @@ export function WorkspaceHub({
             )}
             {tab === "contracts" && (
               <ContractsPanel contracts={contracts} onAnnounce={onAnnounce} />
+            )}
+            {tab === "code" && (
+              <CodeExplorerPanel
+                runId={runId}
+                apiKeys={apiKeys}
+                refreshSignal={refreshSignal}
+                onAnnounce={onAnnounce}
+              />
             )}
             {tab === "agents" && (
               <AgentLayersStudio

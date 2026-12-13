@@ -41,6 +41,7 @@ embeddings = ["fastembed>=0.4"]
 
 [dependency-groups]
 dev = [
+    "aiosqlite>=0.20",
     "mypy>=1.11",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",

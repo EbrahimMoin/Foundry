@@ -1208,3 +1208,40 @@ export const INITIAL_MOCK_OPENAI_SUBSCRIPTION: OpenAISubscriptionStatus = {
     "Single-shot non-tool execution via your own logged-in OpenAI Codex CLI (`codex exec`). Never reads `~/.codex` tokens and blocks tool-calling ReAct loops (A7-2).",
   setup_hint: "Install with `npm i -g @openai/codex` and sign in via `codex login`.",
 };
+
+export const INITIAL_MOCK_WORKSPACE_FILES: Record<string, Record<string, string>> = {
+  [PRIMARY_RUN_ID]: {
+    "backend/app/main.py": `"""Auto-discovering FastAPI application entrypoint."""\n\nfrom fastapi import FastAPI\n\napp = FastAPI(title="s1_bookmarks")\n\n\n@app.get("/api/health")\nasync def health() -> dict[str, str]:\n    return {"status": "ok"}\n`,
+    "backend/app/features/bookmarks/router.py": `"""Bookmarks CRUD & cursor pagination routes."""\n\nfrom fastapi import APIRouter\n\nrouter = APIRouter(prefix="/bookmarks", tags=["bookmarks"])\n\n\n@router.get("")\nasync def list_bookmarks(cursor: str | None = None, limit: int = 20) -> dict[str, object]:\n    return {"items": [], "next_cursor": cursor, "limit": limit}\n`,
+    "frontend/src/features/bookmarks/BookmarkWorkspace.tsx": `export function BookmarkWorkspace() {\n  return (\n    <section className="p-6 space-y-4">\n      <h1 className="text-xl font-semibold">Bookmarks Workspace</h1>\n      <p className="text-sm text-neutral-600">Cursor-paginated bookmarks and faceted tag search.</p>\n    </section>\n  );\n}\n`,
+    "contracts/openapi.yaml": `openapi: 3.1.0\ninfo:\n  title: s1_bookmarks API\n  version: "0.1.0"\npaths:\n  /api/health:\n    get:\n      operationId: healthCheck\n      responses:\n        "200":\n          description: Service healthy\n`,
+  },
+};
+
+export const INITIAL_MOCK_WORKSPACE_DIFFS: Record<
+  string,
+  Array<{
+    path: string;
+    status: "added" | "modified" | "deleted";
+    additions: number;
+    deletions: number;
+    patch: string;
+  }>
+> = {
+  [PRIMARY_RUN_ID]: [
+    {
+      path: "backend/app/features/bookmarks/router.py",
+      status: "added",
+      additions: 9,
+      deletions: 0,
+      patch: `diff --git a/backend/app/features/bookmarks/router.py b/backend/app/features/bookmarks/router.py\nnew file mode 100644\n--- /dev/null\n+++ b/backend/app/features/bookmarks/router.py\n@@ -0,0 +1,9 @@\n+"""Bookmarks CRUD & cursor pagination routes."""\n+\n+from fastapi import APIRouter\n+\n+router = APIRouter(prefix="/bookmarks", tags=["bookmarks"])\n+\n+@router.get("")\n+async def list_bookmarks(cursor: str | None = None, limit: int = 20) -> dict[str, object]:\n+    return {"items": [], "next_cursor": cursor, "limit": limit}`,
+    },
+    {
+      path: "frontend/src/features/bookmarks/BookmarkWorkspace.tsx",
+      status: "added",
+      additions: 7,
+      deletions: 0,
+      patch: `diff --git a/frontend/src/features/bookmarks/BookmarkWorkspace.tsx b/frontend/src/features/bookmarks/BookmarkWorkspace.tsx\nnew file mode 100644\n--- /dev/null\n+++ b/frontend/src/features/bookmarks/BookmarkWorkspace.tsx\n@@ -0,0 +1,7 @@\n+export function BookmarkWorkspace() {\n+  return (\n+    <section className="p-6 space-y-4">\n+      <h1 className="text-xl font-semibold">Bookmarks Workspace</h1>\n+    </section>\n+  );\n+}`,
+    },
+  ],
+};

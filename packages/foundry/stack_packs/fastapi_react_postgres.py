@@ -13,6 +13,7 @@ _SAFE_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 
 _PYTHON_ALLOWLIST = frozenset(
     {
+        "aiosqlite",
         "email-validator",
         "faker",
         "httpx",
@@ -188,6 +189,13 @@ class FastAPIReactPostgresPack:
             '  "sqlalchemy[asyncio]>=2.0",\n'
             '  "uvicorn[standard]>=0.30",\n'
             "]\n\n"
+            "[project.optional-dependencies]\n"
+            "dev = [\n"
+            '  "aiosqlite>=0.20",\n'
+            '  "httpx>=0.27",\n'
+            '  "pytest>=8.0",\n'
+            '  "pytest-asyncio>=0.24",\n'
+            "]\n\n"
             "[tool.pytest.ini_options]\n"
             'pythonpath = ["."]\n'
             'asyncio_mode = "auto"\n\n'
@@ -342,12 +350,25 @@ script_location = migrations
 prepend_sys_path = .
 """
 
-_CORE_CONFIG_PY = """from pydantic_settings import BaseSettings
+_CORE_CONFIG_PY = """import os
 
+from pydantic import BaseModel
 
-class Settings(BaseSettings):
-    database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/app"
-    jwt_secret: str = "dev-only-secret"
+try:
+    from pydantic_settings import BaseSettings as _BaseSettings
+except ImportError:
+
+    class Settings(BaseModel):  # type: ignore[no-redef]
+        database_url: str = os.environ.get(
+            "DATABASE_URL",
+            "postgresql+asyncpg://postgres:postgres@localhost:5432/app",
+        )
+        jwt_secret: str = os.environ.get("JWT_SECRET", "dev-only-secret")
+else:
+
+    class Settings(_BaseSettings):
+        database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/app"
+        jwt_secret: str = "dev-only-secret"
 
 
 settings = Settings()
@@ -431,6 +452,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -438,8 +460,11 @@ from urllib.parse import urlsplit
 
 import httpx
 import pytest
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
+from app.core.db import get_db
 from app.main import app
+from app.models.base import Base
 
 _TRACE_FILE = Path(".foundry_tmp/g3_request_trace.jsonl")
 _LOCKED_OPENAPI_FILE = Path(".foundry_tmp/locked_openapi.json")
@@ -699,7 +724,35 @@ def auth_headers():
 
 
 @pytest.fixture
-async def client(validation_recorder: RequestValidationRecorder) -> Any:
+async def db_session() -> AsyncIterator[AsyncSession]:
+    """Isolated ephemeral test DB (defaults to in-memory aiosqlite when no Postgres is set)."""
+    db_url = os.environ.get("TEST_DATABASE_URL") or "sqlite+aiosqlite:///:memory:"
+    test_engine = create_async_engine(db_url, echo=False)
+    async with test_engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    session_factory = async_sessionmaker(test_engine, expire_on_commit=False)
+
+    async def _override_get_db() -> AsyncIterator[AsyncSession]:
+        async with session_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = _override_get_db
+    try:
+        async with session_factory() as session:
+            yield session
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+        async with test_engine.begin() as conn:
+            await conn.run_sync(Base.metadata.drop_all)
+        await test_engine.dispose()
+
+
+@pytest.fixture
+async def client(
+    validation_recorder: RequestValidationRecorder,
+    db_session: AsyncSession,
+) -> AsyncIterator[httpx.AsyncClient]:
+    _ = db_session
     spec = _load_openapi_spec()
     transport = httpx.ASGITransport(app=app)
     async with _InstrumentedAsyncClient(

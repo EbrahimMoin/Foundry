@@ -7,10 +7,10 @@ import contextlib
 import functools
 import shutil
 import tempfile
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from langgraph.checkpoint.memory import MemorySaver
 
@@ -19,6 +19,13 @@ from foundry.agents.graphs.implementer_graph import (
     build_implementer_graph,
     implementer_thread_id,
 )
+from foundry.agents.graphs.verifier_graph import (
+    G3VerificationResult,
+    VerifierGraphDeps,
+    run_g3_verification,
+)
+from foundry.api.workspace_export import build_workspace_snapshot_payload
+from foundry.blackboard.events import EventRelay
 from foundry.blackboard.models import RunRecord, TaskRecord
 from foundry.blackboard.repository import NotFoundError
 from foundry.concurrency.merge_queue import SerialMergeQueue
@@ -40,10 +47,11 @@ from foundry.gateway.protocol import TransportError
 from foundry.gateway.router import GatewayPolicyError, ModelGateway, RunBudgetState
 from foundry.mcp_servers.git_server import GitMCPServer
 from foundry.mcp_servers.sandbox_server import SandboxMCPServer
+from foundry.sandbox.factory import sandbox_db_env
 from foundry.sandbox.protocol import SandboxProvider
 from foundry.sandbox.semaphore import HeavyExecSemaphore
 from foundry.sandbox.workspace_sync import sync_worktree_to_workspace
-from foundry.security.hardened_git import HardenedGit
+from foundry.security.hardened_git import GitError, HardenedGit
 from foundry.security.vault import SecretReader, VaultError
 from foundry.stack_packs import FastAPIReactPostgresPack, StackPack
 from foundry.supervisor import (
@@ -53,6 +61,8 @@ from foundry.supervisor import (
     create_postgres_saver_context,
 )
 from foundry.verification.gates import GateRunner
+from foundry.verification.models import G4ReviewResult, GateReport
+from foundry.verification.review import G4Reviewer
 
 if TYPE_CHECKING:
     from foundry.api.state import DaemonState
@@ -144,6 +154,96 @@ async def _noop_checkpointer_ctx(saver: MemorySaver) -> AsyncIterator[MemorySave
     yield saver
 
 
+def _resolve_implementer_family(models_cfg: ModelsConfig) -> str | None:
+    prof_name = models_cfg.assignments.roles.get("implementer")
+    if prof_name and prof_name in models_cfg.profiles:
+        prof = models_cfg.profiles[prof_name]
+        if prof.family:
+            return prof.family
+        prov = models_cfg.providers.get(prof.provider)
+        return prov.family if prov else None
+    return None
+
+
+class _SandboxG5Verifier:
+    """Runs Gate G5 combined-code checks inside a fresh sandbox without re-acquiring semaphore."""
+
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        sandbox_provider: SandboxProvider,
+        stack_pack: StackPack,
+        git: HardenedGit,
+        repo: Any,
+        relay: EventRelay,
+        pinned_openapi: dict[str, Any] | None = None,
+        pinned_testids: Sequence[str] = (),
+    ) -> None:
+        self._run_id = run_id
+        self._sandbox_provider = sandbox_provider
+        self._stack_pack = stack_pack
+        self._git = git
+        self._repo = repo
+        self._relay = relay
+        self._pinned_openapi = pinned_openapi
+        self._pinned_testids = list(pinned_testids)
+
+    async def verify_combined(
+        self,
+        *,
+        worktree_dir: Path,
+        workspace_dir: Path,
+        task: TaskRecord,
+        base_sha: str,
+        allowed_write_set: Sequence[str],
+    ) -> GateReport:
+        sbx = await self._sandbox_provider.create(
+            f"g5_{task.id}",
+            self._stack_pack.sandbox_image,
+            workspace_dir,
+            sandbox_db_env(),
+        )
+        try:
+            # SerialMergeQueue already holds HeavyExecSemaphore(MERGE_QUEUE_G5),
+            # so pass semaphore=None to prevent nested semaphore deadlock.
+            runner = GateRunner(
+                self._sandbox_provider,
+                sbx,
+                stack_pack=self._stack_pack,
+                git=self._git,
+                worktree_dir=worktree_dir,
+                write_set=allowed_write_set,
+                pinned_openapi=self._pinned_openapi,
+                pinned_testids=self._pinned_testids,
+                run_frontend=task.domain in {"frontend", "integration"},
+                run_schemathesis=task.domain in {"backend", "integration"},
+                allow_infra=task.domain == "infra",
+                semaphore=None,
+            )
+            report = await runner.run_g5(
+                base_sha=base_sha,
+                extra_allowed_paths=allowed_write_set,
+            )
+            await self._repo.emit_event(
+                run_id=self._run_id,
+                event_type="gate.g5_completed",
+                subject_id=task.id,
+                payload={
+                    "task_id": task.id,
+                    "passed": report.passed,
+                    "checks": [{"name": c.name, "passed": c.passed} for c in report.checks],
+                    "violations": len(report.violations),
+                    "summary": report.summary(),
+                },
+            )
+            await self._relay.flush_once()
+            return report
+        finally:
+            with contextlib.suppress(Exception):
+                await self._sandbox_provider.destroy(sbx)
+
+
 class RunOrchestrationService:
     """Runs background Wave 1 -> Wave 2 `RunSupervisor` workflows per Blackboard run."""
 
@@ -165,6 +265,8 @@ class RunOrchestrationService:
         self._run_contexts: dict[str, dict[str, Any]] = {}
         self._run_roots: dict[str, Path] = {}
         self._run_workspaces: dict[str, Path] = {}
+        self._run_base_shas: dict[str, str] = {}
+        self._task_worktrees: dict[str, dict[str, Path]] = {}
         self._memory_checkpointer = MemorySaver()
 
     def is_running(self, run_id: str) -> bool:
@@ -281,10 +383,52 @@ class RunOrchestrationService:
 
     def _cleanup_run_dir(self, run_id: str) -> None:
         self._run_workspaces.pop(run_id, None)
+        self._run_base_shas.pop(run_id, None)
+        self._task_worktrees.pop(run_id, None)
         root = self._run_roots.pop(run_id, None)
         if root is not None and root.exists():
             with contextlib.suppress(OSError):
                 shutil.rmtree(root)
+
+    async def _persist_workspace_snapshot(
+        self,
+        run_id: str,
+        repo_dir: Path,
+        *,
+        git: HardenedGit | None = None,
+    ) -> None:
+        if not await asyncio.to_thread(repo_dir.is_dir):
+            return
+        try:
+            await self._state.repo.get_run(run_id)
+        except NotFoundError:
+            return
+        base_sha = self._run_base_shas.get(run_id)
+        archive_gzip, manifest, diff_summary, head_sha = await build_workspace_snapshot_payload(
+            repo_dir,
+            base_sha=base_sha,
+            git=git,
+        )
+        await self._state.repo.save_workspace_snapshot(
+            run_id=run_id,
+            archive_gzip=archive_gzip,
+            manifest=manifest,
+            diff_summary=diff_summary,
+            base_sha=base_sha,
+            head_sha=head_sha,
+        )
+        await self._state.repo.emit_event(
+            run_id=run_id,
+            event_type="workspace.snapshot_saved",
+            subject_id=run_id,
+            payload={
+                "run_id": run_id,
+                "file_count": len(manifest),
+                "archive_bytes": len(archive_gzip),
+                "head_sha": head_sha,
+            },
+        )
+        await self._state.relay.flush_once()
 
     async def _post_chat_update(self, run_id: str, body: str) -> None:
         thread_id = f"chat_{run_id}"
@@ -340,7 +484,10 @@ class RunOrchestrationService:
         run: RunRecord,
         sandbox_provider: SandboxProvider,
         gateway: ModelGateway,
+        models_cfg: ModelsConfig,
         budget_cfg: Any,
+        pinned_openapi: dict[str, Any] | None = None,
+        pinned_testids: Sequence[str] = (),
     ) -> ParallelWaveScheduler:
         run_root = self._run_roots.get(run.id)
         if run_root is None:
@@ -372,11 +519,30 @@ class RunOrchestrationService:
                 ],
                 allow_infra=True,
             )
+            self._run_base_shas[run.id] = await git.head_sha(repo_dir, "main")
+            await self._persist_workspace_snapshot(run.id, repo_dir, git=git)
+        elif run.id not in self._run_base_shas:
+            self._run_base_shas[run.id] = await git.head_sha(repo_dir, "main")
 
         global_cfg = default_foundry_config()
         semaphore = HeavyExecSemaphore(global_cfg.runtime.max_heavy_exec_slots)
         reservations = WriteReservationManager(self._state.repo)
         package_policy = self._stack_pack.curated_package_policy()
+        impl_family = _resolve_implementer_family(models_cfg)
+        g5_verifier = _SandboxG5Verifier(
+            run_id=run.id,
+            sandbox_provider=sandbox_provider,
+            stack_pack=self._stack_pack,
+            git=git,
+            repo=self._state.repo,
+            relay=self._state.relay,
+            pinned_openapi=pinned_openapi,
+            pinned_testids=pinned_testids,
+        )
+
+        async def _on_task_merged(_merged_task: TaskRecord, _sha: str) -> None:
+            await self._persist_workspace_snapshot(run.id, repo_dir, git=git)
+
         merge_queue = SerialMergeQueue(
             self._state.repo,
             git,
@@ -387,6 +553,8 @@ class RunOrchestrationService:
             workspaces_root=workspaces_root,
             package_policy=package_policy,
             budget_cfg=budget_cfg,
+            g5_verifier=g5_verifier,
+            on_merged=_on_task_merged,
         )
 
         async def _worker_fn(task: TaskRecord, context: dict[str, Any]) -> dict[str, Any]:
@@ -400,6 +568,13 @@ class RunOrchestrationService:
             if await asyncio.to_thread(worktree_dir.exists):
                 await git.remove_worktree(repo_dir, worktree_dir)
             await git.create_worktree(repo_dir, branch_name, "main", worktree_dir)
+            self._task_worktrees.setdefault(run.id, {})[task.id] = worktree_dir
+            fresh_task = await self._state.repo.update_task_metadata(
+                task.id,
+                task.version,
+                branch=branch_name,
+                worktree_path=str(worktree_dir),
+            )
             await asyncio.to_thread(sync_worktree_to_workspace, worktree_dir, workspace_dir)
 
             allow_infra = task.domain == "infra" or any(p.startswith(".github/") for p in write_set)
@@ -407,7 +582,7 @@ class RunOrchestrationService:
                 task.id,
                 self._stack_pack.sandbox_image,
                 workspace_dir,
-                {},
+                sandbox_db_env(),
             )
             try:
                 sandbox_mcp = SandboxMCPServer(
@@ -431,8 +606,10 @@ class RunOrchestrationService:
                     git=git,
                     worktree_dir=worktree_dir,
                     write_set=write_set,
-                    run_frontend=task.domain in {"frontend", "integration"},
-                    run_schemathesis=task.domain in {"backend", "integration"},
+                    pinned_openapi=pinned_openapi,
+                    pinned_testids=pinned_testids,
+                    run_frontend=fresh_task.domain in {"frontend", "integration"},
+                    run_schemathesis=fresh_task.domain in {"backend", "integration"},
                     allow_infra=allow_infra,
                     semaphore=semaphore,
                 )
@@ -445,18 +622,18 @@ class RunOrchestrationService:
                     worktree_dir=worktree_dir,
                     git=git,
                     repo=self._state.repo,
-                    task=task,
+                    task=fresh_task,
                     write_set=write_set,
                     contracts=dict(context.get("contracts") or {}),
                 )
                 graph = build_implementer_graph(deps, checkpointer=MemorySaver())
-                tid = implementer_thread_id(run.id, task.id, task.attempt + 1)
+                tid = implementer_thread_id(run.id, fresh_task.id, fresh_task.attempt + 1)
                 init_state = {
                     "run_id": run.id,
-                    "task_id": task.id,
-                    "task_slug": task.feature or task.domain,
-                    "attempt": task.attempt + 1,
-                    "max_attempts": max(1, task.max_attempts),
+                    "task_id": fresh_task.id,
+                    "task_slug": fresh_task.feature or fresh_task.domain,
+                    "attempt": fresh_task.attempt + 1,
+                    "max_attempts": max(1, fresh_task.max_attempts),
                     "step_index": 0,
                     "max_steps": int(budget_cfg.agent_step_limit),
                     "final_status": "running",
@@ -472,12 +649,167 @@ class RunOrchestrationService:
                 with contextlib.suppress(Exception):
                     await sandbox_provider.destroy(sbx)
 
+        async def _g3_verifier(
+            task: TaskRecord,
+            verify_ctx: dict[str, Any],
+        ) -> G3VerificationResult:
+            feat = task.feature or ""
+            if (
+                not feat
+                or task.kind not in {"build", "integration"}
+                or task.domain not in {"backend", "frontend", "integration"}
+            ):
+                res = G3VerificationResult(
+                    task_id=task.id,
+                    feature=feat or task.domain,
+                    status="verified",
+                    summary="G3 skipped for non-feature task.",
+                )
+                await self._state.repo.emit_event(
+                    run_id=run.id,
+                    event_type="gate.g3_completed",
+                    subject_id=task.id,
+                    payload={
+                        "task_id": task.id,
+                        "feature": res.feature,
+                        "status": "skipped",
+                        "summary": res.summary,
+                    },
+                )
+                await self._state.relay.flush_once()
+                return res
+
+            worktree_dir = (
+                Path(task.worktree_path)
+                if task.worktree_path
+                else self._task_worktrees.get(run.id, {}).get(
+                    task.id, worktrees_root / f"{task.id}-a{task.attempt + 1}"
+                )
+            )
+            g3_ws = workspaces_root / f"{task.id}-a{task.attempt + 1}-g3"
+            sync_source = worktree_dir if worktree_dir.is_dir() else repo_dir
+            await asyncio.to_thread(sync_worktree_to_workspace, sync_source, g3_ws)
+
+            allowed_test_paths: list[str] = []
+            if task.domain in {"backend", "integration"}:
+                allowed_test_paths.append(f"backend/tests/blackbox/{feat}/")
+            if task.domain in {"frontend", "integration"}:
+                allowed_test_paths.append(f"frontend/src/features/{feat}/__tests__/")
+
+            domain_kind = cast(Literal["backend", "frontend", "integration"], task.domain)
+            task_ws = await self._state.repo.get_task_write_sets(task.id)
+            sbx = await sandbox_provider.create(
+                f"g3_{task.id}",
+                self._stack_pack.sandbox_image,
+                g3_ws,
+                sandbox_db_env(),
+            )
+            try:
+                deps = VerifierGraphDeps(
+                    gateway=gateway,
+                    provider=sandbox_provider,
+                    sandbox=sbx,
+                    repo=self._state.repo,
+                    task=task,
+                    allowed_test_paths=allowed_test_paths,
+                    contracts=dict(verify_ctx.get("contracts") or {}),
+                    worktree_dir=worktree_dir if worktree_dir.is_dir() else None,
+                    git=git if worktree_dir.is_dir() else None,
+                    task_write_set=task_ws,
+                    peer_implementer_family=impl_family,
+                    declared_testids=list(pinned_testids),
+                    domain_kind=domain_kind,
+                )
+                g3_res = await run_g3_verification(
+                    deps,
+                    round_num=task.attempt + 1,
+                    checkpointer=MemorySaver(),
+                )
+                await self._state.repo.emit_event(
+                    run_id=run.id,
+                    event_type="gate.g3_completed",
+                    subject_id=task.id,
+                    payload={
+                        "task_id": task.id,
+                        "feature": g3_res.feature,
+                        "status": g3_res.status,
+                        "test_files": list(g3_res.test_files),
+                        "summary": g3_res.summary,
+                        "cost_usd": g3_res.cost_usd,
+                    },
+                )
+                await self._state.relay.flush_once()
+                if (
+                    g3_res.status == "escalated_orchestrator"
+                    and "cross-family" in g3_res.summary.lower()
+                ):
+                    await self._post_chat_update(
+                        run.id,
+                        f"Gate G3 requires a cross-family verifier key for task '{task.title}': "
+                        f"{g3_res.summary}",
+                    )
+                return g3_res
+            finally:
+                with contextlib.suppress(Exception):
+                    await sandbox_provider.destroy(sbx)
+                if g3_ws.exists():
+                    with contextlib.suppress(OSError):
+                        await asyncio.to_thread(shutil.rmtree, g3_ws)
+
+        reviewer = G4Reviewer(gateway)
+
+        async def _g4_reviewer(task: TaskRecord, verify_ctx: dict[str, Any]) -> G4ReviewResult:
+            worktree_dir = (
+                Path(task.worktree_path)
+                if task.worktree_path
+                else self._task_worktrees.get(run.id, {}).get(
+                    task.id, worktrees_root / f"{task.id}-a{task.attempt + 1}"
+                )
+            )
+            changed_files: list[str] = []
+            diff_text = ""
+            if worktree_dir.is_dir():
+                with contextlib.suppress(GitError):
+                    changed_files = await git.diff_names(worktree_dir, "main")
+                    diff_text = await git.diff(worktree_dir, "main")
+
+            g3_res = verify_ctx.get("g3_result")
+            g3_summary = g3_res.summary if isinstance(g3_res, G3VerificationResult) else ""
+            g4_res = await reviewer.review_task(
+                task_id=task.id,
+                task_title=task.title,
+                task_description=task.description,
+                changed_files=changed_files,
+                diff_text=diff_text,
+                contracts=dict(verify_ctx.get("contracts") or {}),
+                peer_implementer_family=impl_family,
+                g3_summary=g3_summary,
+            )
+            await self._state.repo.emit_event(
+                run_id=run.id,
+                event_type="gate.g4_completed",
+                subject_id=task.id,
+                payload={
+                    "task_id": task.id,
+                    "approved": g4_res.approved,
+                    "skipped": g4_res.skipped,
+                    "risk_reasons": list(g4_res.risk.reasons),
+                    "findings_count": len(g4_res.findings),
+                    "summary": g4_res.summary,
+                    "model_used": g4_res.model_used,
+                },
+            )
+            await self._state.relay.flush_once()
+            return g4_res
+
         return ParallelWaveScheduler(
             self._state.repo,
             reservations,
             merge_queue,
             self._state.relay,
             worker_fn=_worker_fn,
+            g3_verifier=_g3_verifier,
+            g4_reviewer=_g4_reviewer,
             max_concurrent_tasks=global_cfg.runtime.max_concurrent_tasks,
         )
 
@@ -561,7 +893,10 @@ class RunOrchestrationService:
                     run=run_rec,
                     sandbox_provider=self._state.sandbox_provider,
                     gateway=gateway,
+                    models_cfg=effective_models,
                     budget_cfg=proj_cfg.budgets,
+                    pinned_openapi=ctx.get("pinned_openapi"),
+                    pinned_testids=ctx.get("pinned_testids") or (),
                 )
 
             ckpt_cm = (
@@ -606,6 +941,13 @@ class RunOrchestrationService:
                         pinned_testids=ctx.get("pinned_testids") or (),
                         pinned_testids_yaml=ctx.get("pinned_testids_yaml"),
                     )
+            live_repo = self.get_run_workspace(run_id)
+            if live_repo is not None:
+                await self._persist_workspace_snapshot(
+                    run_id,
+                    live_repo,
+                    git=HardenedGit() if (live_repo / ".git").exists() else None,
+                )
             await self._publish_summary(run_id, summary)
         except asyncio.CancelledError:
             raise

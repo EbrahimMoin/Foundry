@@ -1,0 +1,322 @@
+"""Pure-httpx GitHub Git Data API exporter with SecretScanner pre-flight guard."""
+
+from __future__ import annotations
+
+import base64
+import contextlib
+import re
+from collections.abc import Mapping
+from typing import Any
+
+import httpx
+
+from foundry.api.workspace_export import is_binary_payload
+from foundry.security.scanner import SecretScanner
+from foundry.security.workspace_guard import is_forbidden_git_meta, normalize_repo_path
+
+_OWNER_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_BAD_BRANCH_RE = re.compile(r"[\s~^:?*\[\\]|\.\.")
+
+
+class GitHubExportError(RuntimeError):
+    """Raised when the GitHub REST / Git Data API rejects an export operation."""
+
+    def __init__(self, message: str, *, status_code: int = 502) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class SecretScanBlockedError(ValueError):
+    """Raised when `SecretScanner` finds potential credentials inside files slated for export."""
+
+
+def _validate_target(owner: str, repo: str, branch: str) -> tuple[str, str, str]:
+    clean_owner = owner.strip()
+    clean_repo = repo.strip()
+    clean_branch = branch.strip() or "main"
+    if not _OWNER_RE.match(clean_owner):
+        raise ValueError(f"Invalid GitHub owner/organization name: {clean_owner!r}")
+    if clean_repo in {".", ".."} or not _REPO_RE.match(clean_repo):
+        raise ValueError(f"Invalid GitHub repository name: {clean_repo!r}")
+    if (
+        clean_branch.startswith("/")
+        or clean_branch.endswith("/")
+        or clean_branch.endswith(".lock")
+        or _BAD_BRANCH_RE.search(clean_branch)
+    ):
+        raise ValueError(f"Invalid GitHub branch name: {clean_branch!r}")
+    return clean_owner, clean_repo, clean_branch
+
+
+def scan_export_files(
+    files: Mapping[str, bytes],
+    scanner: SecretScanner | None = None,
+) -> dict[str, bytes]:
+    """Normalize paths, block `.git` internals, and run `SecretScanner` on every text file."""
+    active_scanner = scanner or SecretScanner()
+    clean: dict[str, bytes] = {}
+    for rel_path in sorted(files):
+        norm = normalize_repo_path(rel_path)
+        if is_forbidden_git_meta(norm, allow_infra=True):
+            raise ValueError(f"Git metadata paths cannot be exported: {norm}")
+        payload = files[rel_path]
+        if not is_binary_payload(payload):
+            text = payload.decode("utf-8", errors="replace")
+            matches = active_scanner.scan_text(text)
+            if matches:
+                rules = ", ".join(sorted({m.rule for m in matches}))
+                raise SecretScanBlockedError(
+                    f"Blocked GitHub push: potential secret detected in '{norm}' ({rules}). "
+                    "Remove or rotate the secret before exporting."
+                )
+        clean[norm] = payload
+    if not clean:
+        raise ValueError("Workspace has no exportable files.")
+    return clean
+
+
+def _extract_gh_error(resp: httpx.Response) -> str:
+    with contextlib.suppress(ValueError, KeyError, TypeError):
+        data = resp.json()
+        if isinstance(data, dict) and data.get("message"):
+            return str(data["message"])
+    return resp.text[:300] or f"HTTP {resp.status_code}"
+
+
+async def _ensure_repository(
+    client: httpx.AsyncClient,
+    *,
+    headers: Mapping[str, str],
+    owner: str,
+    repo: str,
+    create_repo: bool,
+    private: bool,
+) -> str:
+    repo_resp = await client.get(f"/repos/{owner}/{repo}", headers=headers)
+    if repo_resp.status_code == 200:
+        data = repo_resp.json()
+        return str(data.get("default_branch") or "main")
+
+    if repo_resp.status_code == 401:
+        raise GitHubExportError("GitHub token is invalid or expired.", status_code=401)
+    if repo_resp.status_code != 404:
+        raise GitHubExportError(
+            f"GitHub repository lookup failed ({repo_resp.status_code}): "
+            f"{_extract_gh_error(repo_resp)}",
+            status_code=502,
+        )
+
+    if not create_repo:
+        raise GitHubExportError(
+            f"GitHub repository '{owner}/{repo}' does not exist. "
+            "Enable 'Create repository if missing' to create it automatically.",
+            status_code=404,
+        )
+
+    me_resp = await client.get("/user", headers=headers)
+    if me_resp.status_code != 200:
+        raise GitHubExportError(
+            f"Unable to verify authenticated GitHub user ({me_resp.status_code}): "
+            f"{_extract_gh_error(me_resp)}",
+            status_code=401 if me_resp.status_code == 401 else 502,
+        )
+    login = str((me_resp.json() or {}).get("login") or "")
+    endpoint = "/user/repos" if login.lower() == owner.lower() else f"/orgs/{owner}/repos"
+    create_resp = await client.post(
+        endpoint,
+        headers=headers,
+        json={
+            "name": repo,
+            "private": private,
+            "auto_init": True,
+            "description": "Generated by Foundry",
+        },
+    )
+    if create_resp.status_code not in {200, 201}:
+        raise GitHubExportError(
+            f"Failed to create GitHub repository '{owner}/{repo}' "
+            f"({create_resp.status_code}): {_extract_gh_error(create_resp)}",
+            status_code=400 if create_resp.status_code == 422 else 502,
+        )
+    created = create_resp.json() or {}
+    return str(created.get("default_branch") or "main")
+
+
+async def push_workspace_to_github(
+    *,
+    files: Mapping[str, bytes],
+    owner: str,
+    repo: str,
+    token: str,
+    branch: str = "main",
+    commit_message: str = "feat: export Foundry build",
+    create_repo: bool = False,
+    private: bool = True,
+    api_base: str = "https://api.github.com",
+    scanner: SecretScanner | None = None,
+    client: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """Push a validated `.git`-free snapshot atomically via the GitHub Git Data API."""
+    clean_owner, clean_repo, clean_branch = _validate_target(owner, repo, branch)
+    clean_token = token.strip()
+    if not clean_token:
+        raise ValueError("A GitHub personal access token is required.")
+
+    safe_files = scan_export_files(files, scanner=scanner)
+
+    headers = {
+        "Authorization": f"Bearer {clean_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "foundry-exporter/1.0",
+    }
+
+    owns_client = client is None
+    active_client = client or httpx.AsyncClient(
+        base_url=api_base.rstrip("/"),
+        headers=headers,
+        timeout=30.0,
+    )
+    try:
+        default_branch = await _ensure_repository(
+            active_client,
+            headers=headers,
+            owner=clean_owner,
+            repo=clean_repo,
+            create_repo=create_repo,
+            private=private,
+        )
+
+        # Resolve target branch head (or bootstrap an empty repo before Git Data API calls)
+        target_ref_exists = False
+        parent_sha: str | None = None
+        ref_resp = await active_client.get(
+            f"/repos/{clean_owner}/{clean_repo}/git/ref/heads/{clean_branch}",
+            headers=headers,
+        )
+        if ref_resp.status_code == 200:
+            target_ref_exists = True
+            parent_sha = str(((ref_resp.json() or {}).get("object") or {}).get("sha") or "") or None
+        elif ref_resp.status_code == 409:
+            init_b64 = base64.b64encode(b"# Foundry Export\n").decode("ascii")
+            seed_resp = await active_client.put(
+                f"/repos/{clean_owner}/{clean_repo}/contents/README.md",
+                headers=headers,
+                json={
+                    "message": "chore: initialize repository",
+                    "content": init_b64,
+                    "branch": clean_branch,
+                },
+            )
+            if seed_resp.status_code not in {200, 201}:
+                raise GitHubExportError(
+                    f"Failed to bootstrap empty repository ({seed_resp.status_code}): "
+                    f"{_extract_gh_error(seed_resp)}",
+                    status_code=502,
+                )
+            seed_commit = ((seed_resp.json() or {}).get("commit") or {}).get("sha")
+            parent_sha = str(seed_commit) if seed_commit else None
+            target_ref_exists = True
+        elif ref_resp.status_code == 404 and clean_branch != default_branch:
+            default_ref = await active_client.get(
+                f"/repos/{clean_owner}/{clean_repo}/git/ref/heads/{default_branch}",
+                headers=headers,
+            )
+            if default_ref.status_code == 200:
+                parent_sha = (
+                    str(((default_ref.json() or {}).get("object") or {}).get("sha") or "") or None
+                )
+
+        # Create blobs for every regular file in the snapshot
+        tree_entries: list[dict[str, str]] = []
+        for path, payload in safe_files.items():
+            blob_resp = await active_client.post(
+                f"/repos/{clean_owner}/{clean_repo}/git/blobs",
+                headers=headers,
+                json={
+                    "content": base64.b64encode(payload).decode("ascii"),
+                    "encoding": "base64",
+                },
+            )
+            if blob_resp.status_code not in {200, 201}:
+                raise GitHubExportError(
+                    f"Failed creating blob for '{path}' ({blob_resp.status_code}): "
+                    f"{_extract_gh_error(blob_resp)}",
+                    status_code=502,
+                )
+            blob_sha = str((blob_resp.json() or {}).get("sha") or "")
+            tree_entries.append(
+                {
+                    "path": path,
+                    "mode": "100644",
+                    "type": "blob",
+                    "sha": blob_sha,
+                }
+            )
+
+        tree_resp = await active_client.post(
+            f"/repos/{clean_owner}/{clean_repo}/git/trees",
+            headers=headers,
+            json={"tree": tree_entries},
+        )
+        if tree_resp.status_code not in {200, 201}:
+            raise GitHubExportError(
+                f"Failed creating Git tree ({tree_resp.status_code}): "
+                f"{_extract_gh_error(tree_resp)}",
+                status_code=502,
+            )
+        tree_sha = str((tree_resp.json() or {}).get("sha") or "")
+
+        commit_payload: dict[str, Any] = {
+            "message": commit_message.strip() or "feat: export Foundry build",
+            "tree": tree_sha,
+            "parents": [parent_sha] if parent_sha else [],
+        }
+        commit_resp = await active_client.post(
+            f"/repos/{clean_owner}/{clean_repo}/git/commits",
+            headers=headers,
+            json=commit_payload,
+        )
+        if commit_resp.status_code not in {200, 201}:
+            raise GitHubExportError(
+                f"Failed creating Git commit ({commit_resp.status_code}): "
+                f"{_extract_gh_error(commit_resp)}",
+                status_code=502,
+            )
+        commit_sha = str((commit_resp.json() or {}).get("sha") or "")
+
+        if target_ref_exists:
+            update_resp = await active_client.patch(
+                f"/repos/{clean_owner}/{clean_repo}/git/refs/heads/{clean_branch}",
+                headers=headers,
+                json={"sha": commit_sha, "force": False},
+            )
+            if update_resp.status_code not in {200, 201}:
+                raise GitHubExportError(
+                    f"Failed updating branch '{clean_branch}' ({update_resp.status_code}): "
+                    f"{_extract_gh_error(update_resp)}",
+                    status_code=502,
+                )
+        else:
+            create_ref_resp = await active_client.post(
+                f"/repos/{clean_owner}/{clean_repo}/git/refs",
+                headers=headers,
+                json={"ref": f"refs/heads/{clean_branch}", "sha": commit_sha},
+            )
+            if create_ref_resp.status_code not in {200, 201}:
+                raise GitHubExportError(
+                    f"Failed creating branch '{clean_branch}' ({create_ref_resp.status_code}): "
+                    f"{_extract_gh_error(create_ref_resp)}",
+                    status_code=502,
+                )
+
+        return {
+            "repo_url": f"https://github.com/{clean_owner}/{clean_repo}",
+            "branch": clean_branch,
+            "commit_sha": commit_sha,
+            "files_pushed": len(safe_files),
+        }
+    finally:
+        if owns_client:
+            await active_client.aclose()

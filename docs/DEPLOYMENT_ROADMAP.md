@@ -48,11 +48,12 @@ To run reliably inside Render Free's **512 MB RAM** limit and survive sleep/rest
 
 | Slice | Scope | Key Deliverables |
 | --- | --- | --- |
-| **`W0`** *(Current)* | Dual-Track Roadmap Docs | `docs/DEPLOYMENT_ROADMAP.md`, updated `README.md` build status & zero-Docker Quick Start, updated `AGENTS.md` architecture pointer. |
-| **`W1`** | Zero-Docker Neon Storage & Per-User Vault | SSL-aware `DATABASE_URL` / `POSTGRES_URL` resolution in `packages/foundry/blackboard/dsn.py`; Alembic `0003_cloud_multi_tenant_and_settings.py` (`user_settings`, server-side `FOUNDRY_MASTER_KEY` envelope-encrypted `user_api_keys`, `owner_user_id` on `runs`); `SettingsStore` & `SecretStore` protocols; Dockerless `foundry serve` when remote DSN or `--state-file` is set. |
-| **`W2`** | Live $0 Cloud Deploy + Clerk Auth | `render.yaml` for FastAPI service, `dashboard/vercel.json` SPA rewrites & API env config, dynamic CORS allowlist, Clerk `@clerk/react` sign-in + FastAPI JWKS verification (`FOUNDRY_AUTH_MODE=clerk|local`), live `foundr.ai` staging deploy. |
-| **`W3`** | Cloud `SandboxProvider` (Modal / E2B) | Implement `ModalSandboxProvider` / `E2BSandboxProvider` behind `foundry.sandbox.protocol.SandboxProvider`, handle workspace sync & security pre-walk in cloud microVMs, expose live sandbox app preview URLs in Workspace pane. |
-| **`W4`** | End-to-End Live Multi-Agent Runs | Wire `NewChatView` / `POST /api/runs` to full Wave 1 → Wave 2 supervisor orchestration streaming live progress, contracts, decisions, and diffs; hide local-only `OpenAI Subscription (Codex CLI)` adapter when running in Cloud Web mode (`A7-2`). |
+| **`W0`** *(Completed)* | Dual-Track Roadmap Docs | `docs/DEPLOYMENT_ROADMAP.md`, updated `README.md` build status & zero-Docker Quick Start, updated `AGENTS.md` architecture pointer. |
+| **`W1`** *(Completed)* | Zero-Docker Neon Storage & Per-User Vault | SSL-aware `DATABASE_URL` / `POSTGRES_URL` resolution in `packages/foundry/blackboard/dsn.py`; Alembic `0003_cloud_multi_tenant_and_settings.py` (`user_settings`, server-side `FOUNDRY_MASTER_KEY` envelope-encrypted `user_api_keys`, `owner_user_id` on `runs`); `SettingsStore` & `SecretStore` protocols; Dockerless `foundry serve` when remote DSN or `--state-file` is set. |
+| **`W2`** *(Completed)* | Live $0 Cloud Deploy + Clerk Auth | `render.yaml` for FastAPI service, `dashboard/vercel.json` SPA rewrites & API env config, dynamic CORS allowlist, Clerk `@clerk/react` sign-in + FastAPI JWKS verification (`FOUNDRY_AUTH_MODE=clerk|local`), live `foundr.ai` staging deploy. |
+| **`W3`** *(Completed)* | Cloud `SandboxProvider` (Modal / E2B) | Implement `ModalSandboxProvider` behind `foundry.sandbox.protocol.SandboxProvider`, handle workspace sync & security pre-walk in cloud microVMs, expose live sandbox app preview URLs in Workspace pane. |
+| **`W4`** *(Completed)* | End-to-End Live Multi-Agent Runs | Wire `NewChatView` / `POST /api/runs` to full Wave 1 → Wave 2 supervisor orchestration streaming live progress, contracts, decisions, and diffs; hide local-only `OpenAI Subscription (Codex CLI)` adapter when running in Cloud Web mode (`A7-2`). |
+| **`W5`** *(Completed)* | Durable Snapshots, Code Export & Full Gates | Alembic `0004_run_workspaces` Postgres workspace tar snapshots surviving Render sleep; Code Explorer, Diff Viewer, ZIP download, and SecretScanner-guarded GitHub Git Data API push; full cross-family `G3` + `G4` + `G5` verification wired into `RunOrchestrationService`; cloud sandbox ephemeral SQLite test DB (`aiosqlite`). |
 
 ---
 

@@ -106,6 +106,7 @@ export function App({ accountSlot }: AppProps = {}) {
   const [section, setSection] = useState<PrimarySection>("stream");
   const [workspaceInitialTab, setWorkspaceInitialTab] = useState<WorkspaceTab>("overview");
   const [workspaceKey, setWorkspaceKey] = useState(0);
+  const [workspaceCodeRefresh, setWorkspaceCodeRefresh] = useState(0);
   const [inspector, setInspector] = useState<InspectorSection | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsInitialTab, setSettingsInitialTab] = useState<SettingsTab>("general");
@@ -278,8 +279,13 @@ export function App({ accountSlot }: AppProps = {}) {
           ev.type.startsWith("contract.") ||
           ev.type.startsWith("wave.") ||
           ev.type.startsWith("preview.") ||
+          ev.type.startsWith("gate.") ||
+          ev.type.startsWith("workspace.") ||
           ev.type.startsWith("main.")
         ) {
+          if (ev.type.startsWith("workspace.") || ev.type.startsWith("main.")) {
+            setWorkspaceCodeRefresh((n) => n + 1);
+          }
           void loadRunData(selectedRunId);
           if (ev.type.startsWith("run.") || ev.type.startsWith("wave.")) {
             void Promise.all([api.listRuns(), api.listChats()]).then(([rList, cList]) => {
@@ -908,6 +914,11 @@ export function App({ accountSlot }: AppProps = {}) {
                 setWorkspaceKey((k) => k + 1);
                 setSection("workspace");
               }}
+              onOpenCode={() => {
+                setWorkspaceInitialTab("code");
+                setWorkspaceKey((k) => k + 1);
+                setSection("workspace");
+              }}
               onResolveDecision={handleResolveDecision}
               onOpenInspector={openInspector}
               onOpenWorkspaceTasks={() => {
@@ -938,6 +949,7 @@ export function App({ accountSlot }: AppProps = {}) {
             key={workspaceKey}
             initialTab={workspaceInitialTab}
             runId={selectedRunId}
+            refreshSignal={workspaceCodeRefresh}
             tasks={tasks}
             reservations={reservations}
             contracts={contracts}

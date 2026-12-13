@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Check, ExternalLink, Lock, MessageSquarePlus, Play, X } from "lucide-react";
+import { Check, ExternalLink, FileCode2, Lock, MessageSquarePlus, Play, X } from "lucide-react";
 import type { InspectorSection } from "./CommandDock";
 import type {
   AgentRecord,
@@ -31,6 +31,7 @@ interface ExecutionStreamProps {
   onStartBuild?: () => Promise<void>;
   onResumeBuild?: () => Promise<void>;
   onOpenPreview?: () => void;
+  onOpenCode?: () => void;
   onResolveDecision: (
     decisionId: string,
     body: { action: "approve" | "reject"; choice?: unknown; feedback?: string }
@@ -81,6 +82,7 @@ export function ExecutionStream({
   onStartBuild,
   onResumeBuild,
   onOpenPreview,
+  onOpenCode,
   onResolveDecision,
   onOpenInspector,
   onOpenWorkspaceTasks,
@@ -112,6 +114,10 @@ export function ExecutionStream({
   const pendingDecisions = decisions.filter((d) => d.status === "pending");
   const activeReservations = reservations.filter((r) => !r.released_at);
   const activeAgentsCount = agents.filter((a) => a.status !== "removed").length;
+  const latestG3 = [...events].reverse().find((e) => e.type === "gate.g3_completed");
+  const latestG4 = [...events].reverse().find((e) => e.type === "gate.g4_completed");
+  const latestG5 = [...events].reverse().find((e) => e.type === "gate.g5_completed");
+  const hasSnapshot = events.some((e) => e.type === "workspace.snapshot_saved");
   const projectLabel = run.project_id ?? project?.name ?? "workspace";
   const phaseNorm = run.phase.toLowerCase();
   const isTerminal = ["done", "completed", "stopped"].includes(phaseNorm);
@@ -227,6 +233,18 @@ export function ExecutionStream({
                     <span>Open Live Preview</span>
                   </button>
                 )}
+              {(hasSnapshot || phaseNorm === "done" || phaseNorm === "completed" || (wave1 && wave1.status === "merged")) &&
+                onOpenCode && (
+                  <button
+                    type="button"
+                    onClick={onOpenCode}
+                    className="inline-flex items-center gap-1 text-[11.5px] font-medium hover:underline"
+                    style={{ color: "var(--accent)" }}
+                  >
+                    <FileCode2 className="w-3 h-3" aria-hidden="true" />
+                    <span>Code &amp; Export</span>
+                  </button>
+                )}
               <button
                 type="button"
                 onClick={onOpenAgentsStudio}
@@ -266,6 +284,53 @@ export function ExecutionStream({
                 );
               })}
             </div>
+            {(latestG3 || latestG4 || latestG5) && (
+              <div className="flex flex-wrap items-center gap-2 pt-1 text-[10.5px] font-mono">
+                {latestG3 && (
+                  <span
+                    className="px-2 py-0.5 rounded-full border"
+                    style={{
+                      backgroundColor: "var(--bg-canvas)",
+                      borderColor: "var(--border-hairline)",
+                      color:
+                        latestG3.payload.status === "verified" || latestG3.payload.status === "skipped"
+                          ? "var(--status-nominal)"
+                          : "var(--status-warn)",
+                    }}
+                  >
+                    G3 {String(latestG3.payload.status ?? "ran")}
+                  </span>
+                )}
+                {latestG4 && (
+                  <span
+                    className="px-2 py-0.5 rounded-full border"
+                    style={{
+                      backgroundColor: "var(--bg-canvas)",
+                      borderColor: "var(--border-hairline)",
+                      color: latestG4.payload.approved
+                        ? "var(--status-nominal)"
+                        : "var(--status-warn)",
+                    }}
+                  >
+                    G4 {latestG4.payload.skipped ? "low-risk skip" : latestG4.payload.approved ? "approved" : "changes requested"}
+                  </span>
+                )}
+                {latestG5 && (
+                  <span
+                    className="px-2 py-0.5 rounded-full border"
+                    style={{
+                      backgroundColor: "var(--bg-canvas)",
+                      borderColor: "var(--border-hairline)",
+                      color: latestG5.payload.passed
+                        ? "var(--status-nominal)"
+                        : "var(--status-danger)",
+                    }}
+                  >
+                    G5 {latestG5.payload.passed ? "merged green" : "blocked"}
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         </div>
 

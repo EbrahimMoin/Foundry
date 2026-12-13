@@ -24,6 +24,19 @@ def is_modal_configured(env: Mapping[str, str] | None = None) -> bool:
     )
 
 
+def sandbox_db_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return ephemeral test/runtime DB env vars for cloud sandboxes (zero API secrets)."""
+    source = os.environ if env is None else env
+    db_url = (
+        source.get("FOUNDRY_SANDBOX_DATABASE_URL", "").strip()
+        or "sqlite+aiosqlite:////tmp/foundry_test.db"
+    )
+    return {
+        "DATABASE_URL": db_url,
+        "TEST_DATABASE_URL": db_url,
+    }
+
+
 def detect_sandbox_backend(
     mode: str = "auto",
     *,

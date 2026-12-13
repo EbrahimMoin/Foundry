@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -141,6 +141,7 @@ class SerialMergeQueue:
         conflict_resolver: ConflictResolver | None = None,
         g5_verifier: G5Verifier | None = None,
         schema_refresher: SchemaTemplateRefresher | None = None,
+        on_merged: Callable[[TaskRecord, str], Awaitable[None]] | None = None,
     ) -> None:
         self._repo = repo
         self._git = git
@@ -154,6 +155,7 @@ class SerialMergeQueue:
         self._conflict_resolver = conflict_resolver
         self._g5_verifier = g5_verifier
         self._schema_refresher = schema_refresher
+        self._on_merged = on_merged
         self._queue_lock = asyncio.Lock()
 
     async def _cleanup_branch_and_worktree(self, worktree_dir: Path, branch_name: str) -> None:
@@ -413,6 +415,8 @@ class SerialMergeQueue:
                     "feature": task.feature,
                 },
             )
+            if self._on_merged is not None:
+                await self._on_merged(merged_task, new_main_sha)
 
             spawned_id = await self._maybe_spawn_join_integration(run_id, merged_task, new_main_sha)
             return MergeOutcome(

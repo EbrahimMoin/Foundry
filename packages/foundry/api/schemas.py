@@ -431,3 +431,80 @@ class AuthConfigResponse(BaseModel):
 
     auth_mode: Literal["local", "clerk"]
     cloud_mode: bool
+
+
+class WorkspaceFileEntry(BaseModel):
+    """Single file entry returned by `GET /api/runs/{run_id}/files`."""
+
+    path: str
+    size: int
+    sha256: str
+    language: str = "text"
+    is_binary: bool = False
+
+
+class WorkspaceFilesResponse(BaseModel):
+    """Listing of regular files in a run's live repo or persisted snapshot."""
+
+    run_id: str
+    source: Literal["live", "snapshot", "empty"]
+    head_sha: str | None = None
+    base_sha: str | None = None
+    file_count: int = 0
+    total_bytes: int = 0
+    updated_at: datetime | None = None
+    files: list[WorkspaceFileEntry] = Field(default_factory=list)
+
+
+class WorkspaceFileContentResponse(BaseModel):
+    """Text preview of a single workspace file."""
+
+    run_id: str
+    path: str
+    size: int
+    language: str = "text"
+    is_binary: bool = False
+    truncated: bool = False
+    content: str = ""
+
+
+class WorkspaceFileDiff(BaseModel):
+    """Per-file unified diff summary against the run baseline commit."""
+
+    path: str
+    status: Literal["added", "modified", "deleted"] = "modified"
+    additions: int = 0
+    deletions: int = 0
+    patch: str = ""
+
+
+class WorkspaceDiffResponse(BaseModel):
+    """Combined per-file unified diff payload for a run workspace."""
+
+    run_id: str
+    base_sha: str | None = None
+    head_sha: str | None = None
+    files: list[WorkspaceFileDiff] = Field(default_factory=list)
+
+
+class GitHubExportRequest(BaseModel):
+    """Request body for `POST /api/runs/{run_id}/export/github`."""
+
+    owner: str = Field(min_length=1, max_length=40)
+    repo: str = Field(min_length=1, max_length=100)
+    branch: str = Field(default="main", min_length=1, max_length=120)
+    commit_message: str = Field(default="feat: export Foundry build", max_length=500)
+    create_repo: bool = False
+    private: bool = True
+    github_token: str | None = None
+    token_key_var: str | None = None
+
+
+class GitHubExportResponse(BaseModel):
+    """Successful GitHub Git Data API push receipt."""
+
+    run_id: str
+    repo_url: str
+    branch: str
+    commit_sha: str
+    files_pushed: int

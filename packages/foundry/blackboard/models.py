@@ -17,6 +17,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     Sequence,
     SmallInteger,
@@ -711,4 +712,34 @@ class EncryptedApiKeyRecord(BaseModel):
     ciphertext: str
     key_version: int = 1
     created_at: datetime
+    updated_at: datetime
+
+
+class RunWorkspaceRow(BlackboardBase):
+    __tablename__ = "run_workspaces"
+
+    run_id: Mapped[str] = mapped_column(ForeignKey("runs.id", ondelete="CASCADE"), primary_key=True)
+    base_sha: Mapped[str | None] = mapped_column(Text)
+    head_sha: Mapped[str | None] = mapped_column(Text)
+    file_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    archive_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    archive_gzip: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    manifest_json: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    diff_summary_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, nullable=False, default=list
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class RunWorkspaceSnapshotRecord(BaseModel):
+    run_id: str
+    base_sha: str | None = None
+    head_sha: str | None = None
+    file_count: int = 0
+    archive_bytes: int = 0
+    archive_gzip_b64: str
+    manifest: list[dict[str, Any]] = Field(default_factory=list)
+    diff_summary: list[dict[str, Any]] = Field(default_factory=list)
     updated_at: datetime

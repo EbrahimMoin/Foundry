@@ -288,6 +288,7 @@ class ModalSandboxProvider:
             "pydantic-settings",
             "pyjwt",
             "asyncpg",
+            "aiosqlite",
             "pyyaml",
             "uvicorn",
             "email-validator",
