@@ -291,10 +291,11 @@ def normalize_api_key_var_name(raw: str) -> str:
 
 
 AgentAuthSource = Literal["profile_default", "api_key", "openai_subscription"]
+SecretBackendKind = Literal["keyring", "encrypted_vault", "cloud_encrypted"]
 
 
 class ApiKeyEntry(BaseModel):
-    """Non-secret metadata for a named API key stored inside CredentialVault."""
+    """Non-secret metadata for a named API key stored inside CredentialVault or cloud DB."""
 
     name: str
     provider: str = Field(
@@ -303,7 +304,7 @@ class ApiKeyEntry(BaseModel):
     )
     key_ref: str
     masked_preview: str
-    backend: Literal["keyring", "encrypted_vault"] = "encrypted_vault"
+    backend: SecretBackendKind = "encrypted_vault"
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @property

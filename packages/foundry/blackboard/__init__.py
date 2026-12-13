@@ -10,7 +10,10 @@ from foundry.blackboard.db import (
 )
 from foundry.blackboard.dsn import (
     DEFAULT_BLACKBOARD_DSN,
+    is_local_docker_dsn,
+    is_pooled_dsn,
     resolve_dsn,
+    resolve_unpooled_dsn,
     to_asyncpg_dsn,
     to_psycopg_dsn,
     to_sqlalchemy_async_dsn,
@@ -77,7 +80,10 @@ __all__ = [
     "TaskRecord",
     "TaskStatus",
     "WriteReservationRecord",
+    "is_local_docker_dsn",
+    "is_pooled_dsn",
     "resolve_dsn",
+    "resolve_unpooled_dsn",
     "run_migrations",
     "run_migrations_sync",
     "to_asyncpg_dsn",

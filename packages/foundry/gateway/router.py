@@ -37,7 +37,7 @@ from foundry.gateway.transports import (
     OpenAICompatibleTransport,
 )
 from foundry.security.scanner import SecretScanner
-from foundry.security.vault import CredentialVault
+from foundry.security.vault import CredentialVault, SecretReader
 
 
 class GatewayPolicyError(Exception):
@@ -201,7 +201,7 @@ class ModelGateway:
         self,
         models_cfg: ModelsConfig,
         *,
-        vault: CredentialVault | None = None,
+        vault: SecretReader | None = None,
         data_policy: DataPolicyConfig | None = None,
         scanner: SecretScanner | None = None,
         normalizer: PromptNormalizer | None = None,
@@ -211,7 +211,7 @@ class ModelGateway:
         run_budget: RunBudgetState | None = None,
     ) -> None:
         self.models_cfg = models_cfg
-        self.vault = vault or CredentialVault()
+        self.vault: SecretReader = vault or CredentialVault()
         self.data_policy = data_policy or DataPolicyConfig()
         self.scanner = scanner or SecretScanner()
         self.normalizer = normalizer or PromptNormalizer()

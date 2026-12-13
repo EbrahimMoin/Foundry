@@ -27,6 +27,7 @@ from foundry.config.schemas import (
     GlobalBudgetConfig,
     ObservabilityConfig,
     RuntimeConfig,
+    SecretBackendKind,
     ServerConfig,
 )
 
@@ -173,7 +174,7 @@ class RuntimeSettingsResponse(BaseModel):
     embeddings: EmbeddingsConfig
     observability: ObservabilityConfig
     budgets: GlobalBudgetConfig
-    secrets_backends: list[Literal["keyring", "encrypted_vault"]] = Field(default_factory=list)
+    secrets_backends: list[SecretBackendKind] = Field(default_factory=list)
 
 
 class PreviewUrlResponse(BaseModel):
@@ -267,7 +268,7 @@ class ApiKeyPublicRecord(BaseModel):
     provider_label: str
     key_ref: str
     masked_preview: str
-    backend: Literal["keyring", "encrypted_vault"]
+    backend: SecretBackendKind
     assigned_agents: list[str] = Field(default_factory=list)
     created_at: datetime
 
@@ -275,7 +276,7 @@ class ApiKeyPublicRecord(BaseModel):
 class ApiKeysStatusResponse(BaseModel):
     """Vault status and masked list of configured named API key variables."""
 
-    backend: Literal["keyring", "encrypted_vault"]
+    backend: SecretBackendKind
     vault_unlocked: bool
     vault_exists: bool
     keys: list[ApiKeyPublicRecord] = Field(default_factory=list)

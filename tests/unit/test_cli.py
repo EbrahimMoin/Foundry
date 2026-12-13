@@ -245,6 +245,10 @@ def test_cli_serve_auto_manages_infra_on_start_and_exit(
             stderr="",
         )
 
+    monkeypatch.delenv("FOUNDRY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+
     monkeypatch.setattr("foundry.cli.main._run_compose", _fake_compose)
     monkeypatch.setattr(
         "foundry.cli.main._open_blackboard",
@@ -308,6 +312,10 @@ def test_cli_serve_skips_infra_with_no_manage_infra_or_state_file(
             stderr="",
         )
 
+    monkeypatch.delenv("FOUNDRY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+
     monkeypatch.setattr("foundry.cli.main._run_compose", _fake_compose)
     monkeypatch.setattr(
         "foundry.cli.main._open_blackboard",
@@ -337,3 +345,50 @@ def test_cli_serve_skips_infra_with_no_manage_infra_or_state_file(
         )
         assert res.exit_code == 0, res.stdout
         assert calls == []
+
+
+def test_cli_serve_skips_infra_automatically_for_remote_neon_database_url(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+
+    calls: list[list[str]] = []
+
+    def _fake_compose(args: list[str], compose_path: Path) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(
+            args=["docker", "compose", "-f", str(compose_path), *args],
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.delenv("FOUNDRY_DATABASE_URL", raising=False)
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "postgresql://user:pass@ep-test-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require",
+    )
+    monkeypatch.setenv("FOUNDRY_MASTER_KEY", "test-master-secret-key-w1")
+    monkeypatch.setattr("foundry.cli.main._run_compose", _fake_compose)
+    monkeypatch.setattr(
+        "foundry.cli.main._open_blackboard",
+        lambda *_args, **_kwargs: (InMemoryBlackboardRepository(), None),
+    )
+    monkeypatch.setattr(uvicorn, "run", lambda *_args, **_kwargs: None)
+
+    cfg_dir = tmp_path / "cfg_neon"
+    proj_dir = tmp_path / "proj_neon"
+    res = runner.invoke(
+        app,
+        [
+            "serve",
+            "--config-dir",
+            str(cfg_dir),
+            "--project-dir",
+            str(proj_dir),
+        ],
+    )
+    assert res.exit_code == 0, res.stdout
+    assert calls == []
+    assert "storage=db" in res.stdout

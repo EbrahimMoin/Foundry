@@ -20,7 +20,7 @@ from foundry.gateway.protocol import (
     TransportError,
     TransportHealth,
 )
-from foundry.security.vault import CredentialVault
+from foundry.security.vault import SecretReader
 
 
 class GoogleGenAITransport:
@@ -30,7 +30,7 @@ class GoogleGenAITransport:
 
     def __init__(
         self,
-        vault: CredentialVault,
+        vault: SecretReader,
         client_factory: Callable[..., Any] | None = None,
     ) -> None:
         self._vault = vault

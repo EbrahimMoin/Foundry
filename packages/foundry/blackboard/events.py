@@ -10,7 +10,7 @@ from typing import Any
 
 import asyncpg
 
-from foundry.blackboard.dsn import to_asyncpg_dsn
+from foundry.blackboard.dsn import is_pooled_dsn, prepare_raw_asyncpg_dsn_and_kwargs
 from foundry.blackboard.models import BlackboardEvent
 from foundry.blackboard.repository import BlackboardRepository
 
@@ -148,9 +148,17 @@ class EventRelay:
         def _on_notify(*_args: Any) -> None:
             wakeup.set()
 
-        if listen_dsn:
-            conn = await asyncpg.connect(to_asyncpg_dsn(listen_dsn))
-            await conn.add_listener(channel, _on_notify)
+        if listen_dsn and not is_pooled_dsn(listen_dsn):
+            raw_dsn, conn_kwargs = prepare_raw_asyncpg_dsn_and_kwargs(listen_dsn)
+            try:
+                conn = await asyncpg.connect(raw_dsn, **conn_kwargs)
+                await conn.add_listener(channel, _on_notify)
+            except Exception:
+                # Fall back gracefully to poll_interval_s if LISTEN is unsupported/sleeping
+                if conn is not None:
+                    with contextlib.suppress(Exception):
+                        await conn.close()
+                conn = None
 
         try:
             await self.flush_once()
@@ -171,7 +179,7 @@ class EventRelay:
                 await self.flush_once()
         finally:
             if conn is not None:
-                try:
+                with contextlib.suppress(Exception):
                     await conn.remove_listener(channel, _on_notify)
-                finally:
+                with contextlib.suppress(Exception):
                     await conn.close()

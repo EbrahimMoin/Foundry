@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
+from foundry.api.user_store import LocalFileUserStore, UserConfigStore
 from foundry.blackboard.events import EventDispatcher, EventRelay
 from foundry.blackboard.repository import BlackboardRepository
 from foundry.config.loader import CONFIG_DIR_DEFAULT
@@ -27,3 +29,19 @@ class DaemonState:
     default_local_preview_url: str = "http://127.0.0.1:5173"
     start_relay_in_lifespan: bool = False
     vault_passphrase: str | None = None
+    storage_mode: Literal["local", "db"] = "local"
+    user_store: UserConfigStore | None = None
+
+    def _set_vault_passphrase(self, value: str | None) -> None:
+        self.vault_passphrase = value
+
+    def resolve_user_store(self) -> UserConfigStore:
+        """Return the active UserConfigStore (defaults to local YAML + CredentialVault)."""
+        if self.user_store is not None:
+            return self.user_store
+        return LocalFileUserStore(
+            config_dir=self.config_dir,
+            project_dir=self.project_dir,
+            get_passphrase=lambda: self.vault_passphrase,
+            set_passphrase=self._set_vault_passphrase,
+        )

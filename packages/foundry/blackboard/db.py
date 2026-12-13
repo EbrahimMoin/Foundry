@@ -18,7 +18,13 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
-from foundry.blackboard.dsn import resolve_dsn, to_sqlalchemy_async_dsn, to_sqlalchemy_sync_dsn
+from foundry.blackboard.dsn import (
+    is_local_docker_dsn,
+    prepare_asyncpg_dsn_and_connect_args,
+    resolve_dsn,
+    resolve_unpooled_dsn,
+    to_sqlalchemy_sync_dsn,
+)
 
 _MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 
@@ -80,7 +86,7 @@ class FastEmbedProvider:
 
 def run_migrations_sync(dsn: str | None = None, revision: str = "head") -> None:
     """Apply Blackboard Alembic migrations synchronously using psycopg v3."""
-    sync_url = to_sqlalchemy_sync_dsn(resolve_dsn(dsn))
+    sync_url = to_sqlalchemy_sync_dsn(resolve_unpooled_dsn(dsn))
     cfg = Config(str(_MIGRATIONS_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(_MIGRATIONS_DIR))
     cfg.set_main_option("sqlalchemy.url", sync_url)
@@ -97,12 +103,18 @@ class BlackboardDB:
 
     def __init__(self, dsn: str | None = None, *, echo: bool = False) -> None:
         self.raw_dsn = resolve_dsn(dsn)
-        self.async_dsn = to_sqlalchemy_async_dsn(self.raw_dsn)
-        self.engine: AsyncEngine = create_async_engine(
-            self.async_dsn,
-            echo=echo,
-            pool_pre_ping=True,
-        )
+        self.async_dsn, self.connect_args = prepare_asyncpg_dsn_and_connect_args(self.raw_dsn)
+        engine_kwargs: dict[str, Any] = {
+            "echo": echo,
+            "pool_pre_ping": True,
+            "connect_args": self.connect_args,
+        }
+        if not is_local_docker_dsn(self.raw_dsn):
+            # Lean connection pooling for 512 MB RAM environments (e.g. Render Free + Neon)
+            engine_kwargs["pool_size"] = 3
+            engine_kwargs["max_overflow"] = 2
+            engine_kwargs["pool_recycle"] = 300
+        self.engine: AsyncEngine = create_async_engine(self.async_dsn, **engine_kwargs)
         self.session_factory: async_sessionmaker[AsyncSession] = async_sessionmaker(
             self.engine,
             expire_on_commit=False,

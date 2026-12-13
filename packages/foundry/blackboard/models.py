@@ -60,9 +60,11 @@ _TASK_STATUS_TYPE = Enum(
 
 class RunRow(BlackboardBase):
     __tablename__ = "runs"
+    __table_args__ = (Index("runs_owner_user_idx", "owner_user_id", "started_at"),)
 
     id: Mapped[str] = mapped_column(Text, primary_key=True)
     project_id: Mapped[str] = mapped_column(Text, nullable=False)
+    owner_user_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     phase: Mapped[str] = mapped_column(Text, nullable=False, default="planning")
     budget_usd: Mapped[float] = mapped_column(Numeric(8, 2), nullable=False)
     spent_usd: Mapped[float] = mapped_column(Numeric(8, 4), nullable=False, default=0.0)
@@ -442,6 +444,7 @@ class ProcessedEventRow(BlackboardBase):
 class RunRecord(BaseModel):
     id: str
     project_id: str
+    owner_user_id: str | None = None
     phase: str
     budget_usd: float
     spent_usd: float
@@ -659,3 +662,53 @@ class ContractSubscriptionRecord(BaseModel):
     contract_id: str
     task_id: str
     scope: list[str] = Field(default_factory=list)
+
+
+class UserSettingsRow(BlackboardBase):
+    __tablename__ = "user_settings"
+
+    user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    models_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    agents_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    project_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class UserApiKeyRow(BlackboardBase):
+    __tablename__ = "user_api_keys"
+
+    user_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    key_name: Mapped[str] = mapped_column(Text, primary_key=True)
+    provider: Mapped[str] = mapped_column(Text, nullable=False, default="custom")
+    key_ref: Mapped[str] = mapped_column(Text, nullable=False)
+    masked_preview: Mapped[str] = mapped_column(Text, nullable=False)
+    ciphertext: Mapped[str] = mapped_column(Text, nullable=False)
+    key_version: Mapped[int] = mapped_column(SmallInteger, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class UserSettingsRecord(BaseModel):
+    user_id: str
+    models_json: dict[str, Any] = Field(default_factory=dict)
+    agents_json: dict[str, Any] = Field(default_factory=dict)
+    project_json: dict[str, Any] = Field(default_factory=dict)
+    updated_at: datetime
+
+
+class EncryptedApiKeyRecord(BaseModel):
+    user_id: str
+    key_name: str
+    provider: str = "custom"
+    key_ref: str
+    masked_preview: str
+    ciphertext: str
+    key_version: int = 1
+    created_at: datetime
+    updated_at: datetime

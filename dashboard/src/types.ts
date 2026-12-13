@@ -269,6 +269,8 @@ export interface DataPolicyConfig {
   allow_trace_export: boolean;
 }
 
+export type SecretBackendKind = "keyring" | "encrypted_vault" | "cloud_encrypted";
+
 export interface RuntimeSettingsResponse {
   server: { host: string; port: number };
   runtime: {
@@ -295,7 +297,7 @@ export interface RuntimeSettingsResponse {
   budgets: {
     monthly_usd: number;
   };
-  secrets_backends: Array<"keyring" | "encrypted_vault">;
+  secrets_backends: SecretBackendKind[];
 }
 
 export interface PreviewUrlResponse {
@@ -381,13 +383,13 @@ export interface ApiKeyPublicRecord {
   provider_label: string;
   key_ref: string;
   masked_preview: string;
-  backend: "keyring" | "encrypted_vault";
+  backend: SecretBackendKind;
   assigned_agents: string[];
   created_at: string;
 }
 
 export interface ApiKeysStatusResponse {
-  backend: "keyring" | "encrypted_vault";
+  backend: SecretBackendKind;
   vault_unlocked: boolean;
   vault_exists: boolean;
   keys: ApiKeyPublicRecord[];

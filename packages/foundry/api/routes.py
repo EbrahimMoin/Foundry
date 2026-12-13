@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import os
 from collections import defaultdict
-from pathlib import Path
 from typing import Any, Literal, cast
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -48,6 +46,7 @@ from foundry.api.schemas import (
     VaultUnlockRequest,
 )
 from foundry.api.state import DaemonState
+from foundry.api.user_store import UserConfigStore, provider_label
 from foundry.blackboard.models import (
     AgentRecord,
     ContractRecord,
@@ -68,35 +67,20 @@ from foundry.config.catalog import (
     provider_config_from_catalog,
 )
 from foundry.config.loader import (
-    ConfigError,
-    default_agent_roster_config,
-    default_api_keys_registry,
     default_foundry_config,
-    default_models_config,
-    default_project_config,
     ensure_subscription_provider,
-    load_agent_roster_config,
-    load_api_keys_registry,
     load_foundry_config,
-    load_models_config,
-    load_project_config,
-    save_agent_roster_config,
-    save_api_keys_registry,
-    save_models_config,
-    save_project_config,
 )
 from foundry.config.schemas import (
     AgentRosterConfig,
     AgentSlotConfig,
     ApiKeyEntry,
-    ApiKeysRegistryConfig,
     AutonomyConfig,
     DataPolicyConfig,
-    FoundryGlobalConfig,
     ModelProfile,
     ModelsConfig,
-    ProjectConfig,
     ProviderConfig,
+    SecretBackendKind,
     TokenPrice,
     TransportKind,
     normalize_api_key_var_name,
@@ -104,7 +88,7 @@ from foundry.config.schemas import (
 from foundry.gateway.protocol import GatewayRequest, TransportError
 from foundry.gateway.router import GatewayPolicyError, ModelGateway
 from foundry.gateway.transports.openai_codex_cli import detect_codex_cli
-from foundry.security.vault import CredentialVault, VaultError
+from foundry.security.vault import VaultError
 
 api_router = APIRouter(prefix="/api", tags=["daemon"])
 
@@ -113,59 +97,14 @@ def _state(request: Request) -> DaemonState:
     return cast(DaemonState, request.app.state.daemon)
 
 
-def _load_models(config_dir: Path) -> ModelsConfig:
-    path = config_dir / "models.yaml"
-    return load_models_config(path) if path.is_file() else default_models_config()
+def _current_user_id(request: Request) -> str:
+    return str(getattr(request.state, "user_id", None) or "local")
 
 
-def _load_foundry(config_dir: Path) -> FoundryGlobalConfig:
-    path = config_dir / "foundry.yaml"
-    return load_foundry_config(path) if path.is_file() else default_foundry_config()
-
-
-def _load_project(project_dir: Path) -> ProjectConfig:
-    path = project_dir / ".foundry" / "project.yaml"
-    return (
-        load_project_config(path)
-        if path.is_file()
-        else default_project_config(name=project_dir.name)
-    )
-
-
-def _load_roster(config_dir: Path) -> AgentRosterConfig:
-    path = config_dir / "agents.yaml"
-    return load_agent_roster_config(path) if path.is_file() else default_agent_roster_config()
-
-
-def _load_keys_registry(config_dir: Path) -> ApiKeysRegistryConfig:
-    path = config_dir / "api_keys.yaml"
-    return load_api_keys_registry(path) if path.is_file() else default_api_keys_registry()
-
-
-def _open_vault(
-    st: DaemonState,
-    passphrase_override: str | None = None,
-) -> tuple[CredentialVault, Path, str | None]:
-    cfg = _load_foundry(st.config_dir)
-    vault_path = Path(cfg.secrets.vault_path).expanduser()
-    resolved_passphrase = (
-        passphrase_override or st.vault_passphrase or os.environ.get("FOUNDRY_VAULT_PASSPHRASE")
-    )
-    vault = CredentialVault(
-        vault_path=vault_path,
-        passphrase=resolved_passphrase,
-        backend_order=cfg.secrets.backend_order,
-    )
-    return vault, vault_path, resolved_passphrase
-
-
-def _mask_secret(secret: str) -> str:
-    stripped = secret.strip()
-    if len(stripped) >= 10:
-        return f"{stripped[:3]}••••{stripped[-4:]}"
-    if len(stripped) >= 5:
-        return f"••••{stripped[-2:]}"
-    return "••••"
+def _run_owner_filter(st: DaemonState, user_id: str) -> str | None:
+    if st.storage_mode == "db" and user_id != "local":
+        return user_id
+    return None
 
 
 def _derive_chat_title(prompt: str, explicit_title: str | None = None) -> str:
@@ -176,8 +115,7 @@ def _derive_chat_title(prompt: str, explicit_title: str | None = None) -> str:
 
 
 def _provider_label(provider_id: str) -> str:
-    entry = get_provider_catalog_entry(provider_id)
-    return entry.label if entry is not None else provider_id
+    return provider_label(provider_id)
 
 
 def _ensure_key_provider_in_models(
@@ -211,8 +149,10 @@ async def health() -> dict[str, str]:
 @api_router.get("/projects", response_model=list[ProjectSummary])
 async def list_projects(request: Request) -> list[ProjectSummary]:
     st = _state(request)
-    proj_cfg = _load_project(st.project_dir)
-    runs = await st.repo.list_runs()
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    proj_cfg = await store.load_project(user_id)
+    runs = await st.repo.list_runs(owner_user_id=_run_owner_filter(st, user_id))
 
     grouped: dict[str, list[RunRecord]] = defaultdict(list)
     for run in runs:
@@ -277,21 +217,28 @@ async def list_runs(
     request: Request,
     project_id: str | None = Query(default=None),
 ) -> list[RunRecord]:
-    return await _state(request).repo.list_runs(project_id=project_id)
+    st = _state(request)
+    user_id = _current_user_id(request)
+    return await st.repo.list_runs(
+        project_id=project_id,
+        owner_user_id=_run_owner_filter(st, user_id),
+    )
 
 
 @api_router.post("/runs", response_model=ChatRunCreatedResponse)
 async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCreatedResponse:
     st = _state(request)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
     cleaned_prompt = body.prompt.strip()
     if not cleaned_prompt:
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
 
-    proj_cfg = _load_project(st.project_dir)
+    proj_cfg = await store.load_project(user_id)
     if body.autonomy_preset is not None and body.autonomy_preset != proj_cfg.autonomy.preset:
         new_autonomy = proj_cfg.autonomy.model_copy(update={"preset": body.autonomy_preset})
         proj_cfg = proj_cfg.model_copy(update={"autonomy": new_autonomy})
-        save_project_config(proj_cfg, st.project_dir / ".foundry" / "project.yaml")
+        await store.save_project(user_id, proj_cfg)
 
     project_slug = (body.project_id or proj_cfg.name).strip() or proj_cfg.name
     budget_usd = body.budget_usd if body.budget_usd is not None else proj_cfg.budgets.per_run_usd
@@ -302,6 +249,7 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
         budget_usd=budget_usd,
         data_policy=proj_cfg.data_policy.model_dump(mode="json"),
         phase="planning",
+        owner_user_id=user_id,
     )
 
     thread_id = f"chat_{run.id}"
@@ -318,7 +266,7 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
         body=cleaned_prompt,
     )
 
-    roster = _load_roster(st.config_dir)
+    roster = await store.load_roster(user_id)
     enabled_slots = sorted(
         (slot for slot in roster.agents if slot.enabled),
         key=lambda s: int(s.layer),
@@ -397,7 +345,8 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
 @api_router.get("/chats", response_model=list[ChatSessionSummary])
 async def list_chats(request: Request) -> list[ChatSessionSummary]:
     st = _state(request)
-    runs = await st.repo.list_runs()
+    user_id = _current_user_id(request)
+    runs = await st.repo.list_runs(owner_user_id=_run_owner_filter(st, user_id))
     summaries: list[ChatSessionSummary] = []
     for run in runs:
         thread = await st.repo.get_thread(f"chat_{run.id}")
@@ -439,7 +388,8 @@ async def delete_run(run_id: str, request: Request) -> RunDeleteResponse:
 @api_router.post("/chats/purge-test-runs", response_model=PurgeTestRunsResponse)
 async def purge_test_runs(request: Request) -> PurgeTestRunsResponse:
     st = _state(request)
-    runs = await st.repo.list_runs()
+    user_id = _current_user_id(request)
+    runs = await st.repo.list_runs(owner_user_id=_run_owner_filter(st, user_id))
     deleted_ids: list[str] = []
     for run in runs:
         thread = await st.repo.get_thread(f"chat_{run.id}")
@@ -466,13 +416,16 @@ async def _run_orchestrator_chat_turn(
     st: DaemonState,
     run: RunRecord,
     thread_id: str,
+    *,
+    user_id: str = "local",
 ) -> MessageRecord:
     """Invoke the Layer 1 Orchestrator (single-shot) using its configured key/subscription."""
-    models_cfg = ensure_subscription_provider(_load_models(st.config_dir))
-    proj_cfg = _load_project(st.project_dir)
-    roster = _load_roster(st.config_dir)
-    registry = _load_keys_registry(st.config_dir)
-    vault, _, _ = _open_vault(st)
+    store = st.resolve_user_store()
+    models_cfg = ensure_subscription_provider(await store.load_models(user_id))
+    proj_cfg = await store.load_project(user_id)
+    roster = await store.load_roster(user_id)
+    registry = await store.load_keys_registry(user_id)
+    secret_reader = await store.build_secret_reader(user_id)
 
     orch_slot = next(
         (s for s in roster.agents if s.layer == 1 and s.enabled),
@@ -512,7 +465,7 @@ async def _run_orchestrator_chat_turn(
 
     gateway = ModelGateway(
         models_cfg,
-        vault=vault,
+        vault=secret_reader,
         data_policy=proj_cfg.data_policy,
     )
     gw_req = GatewayRequest(
@@ -609,7 +562,7 @@ async def create_run_message(
         },
     )
     if body.invoke_orchestrator and body.from_id == "human":
-        await _run_orchestrator_chat_turn(st, run, thread_id)
+        await _run_orchestrator_chat_turn(st, run, thread_id, user_id=_current_user_id(request))
     await st.relay.flush_once()
     return msg
 
@@ -683,7 +636,8 @@ async def add_run_agent(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     norm_profile = f"@{body.model_profile.strip().lstrip('@')}"
-    models_cfg = _load_models(st.config_dir)
+    store = st.resolve_user_store()
+    models_cfg = await store.load_models(_current_user_id(request))
     if norm_profile not in models_cfg.profiles:
         raise HTTPException(status_code=400, detail=f"Unknown model profile: {norm_profile}")
 
@@ -1011,12 +965,17 @@ async def get_settings_catalog() -> ProviderCatalogResponse:
 
 @api_router.get("/settings/providers", response_model=dict[str, ProviderConfig])
 async def get_settings_providers(request: Request) -> dict[str, ProviderConfig]:
-    return _load_models(_state(request).config_dir).providers
+    st = _state(request)
+    models_cfg = await st.resolve_user_store().load_models(_current_user_id(request))
+    return models_cfg.providers
 
 
 @api_router.get("/settings/models", response_model=ModelsConfig)
 async def get_settings_models(request: Request) -> ModelsConfig:
-    return ensure_subscription_provider(_load_models(_state(request).config_dir))
+    st = _state(request)
+    return ensure_subscription_provider(
+        await st.resolve_user_store().load_models(_current_user_id(request))
+    )
 
 
 @api_router.put("/settings/models/assignments", response_model=ModelsConfig)
@@ -1025,7 +984,9 @@ async def update_model_assignments(
     request: Request,
 ) -> ModelsConfig:
     st = _state(request)
-    cfg = ensure_subscription_provider(_load_models(st.config_dir))
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    cfg = ensure_subscription_provider(await store.load_models(user_id))
     merged_roles = {**cfg.assignments.roles, **body.roles}
     try:
         updated = ModelsConfig(
@@ -1034,8 +995,8 @@ async def update_model_assignments(
             assignments=cfg.assignments.model_copy(update={"roles": merged_roles}),
             policies=cfg.policies,
         )
-        save_models_config(updated, st.config_dir / "models.yaml")
-    except (ValueError, ConfigError) as exc:
+        await store.save_models(user_id, updated)
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return updated
 
@@ -1046,7 +1007,9 @@ async def upsert_model_profile(
     request: Request,
 ) -> ModelsConfig:
     st = _state(request)
-    cfg = ensure_subscription_provider(_load_models(st.config_dir))
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    cfg = ensure_subscription_provider(await store.load_models(user_id))
     norm_profile = f"@{body.profile_name.strip().lstrip('@')}"
     if not norm_profile or len(norm_profile) < 2:
         raise HTTPException(status_code=400, detail="Profile name must not be empty")
@@ -1072,7 +1035,7 @@ async def upsert_model_profile(
             norm_key = normalize_api_key_var_name(body.api_key_var)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        registry = _load_keys_registry(st.config_dir)
+        registry = await store.load_keys_registry(user_id)
         key_entry = next((k for k in registry.keys if k.name == norm_key), None)
         if key_entry is None:
             raise HTTPException(status_code=400, detail=f"Unknown API key variable '{norm_key}'")
@@ -1143,8 +1106,8 @@ async def upsert_model_profile(
             assignments=cfg.assignments,
             policies=cfg.policies,
         )
-        save_models_config(updated, st.config_dir / "models.yaml")
-    except (ValueError, ConfigError) as exc:
+        await store.save_models(user_id, updated)
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return updated
 
@@ -1152,7 +1115,9 @@ async def upsert_model_profile(
 @api_router.delete("/settings/models/profiles/{profile_name}", response_model=ModelsConfig)
 async def delete_model_profile(profile_name: str, request: Request) -> ModelsConfig:
     st = _state(request)
-    cfg = ensure_subscription_provider(_load_models(st.config_dir))
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    cfg = ensure_subscription_provider(await store.load_models(user_id))
     norm = f"@{profile_name.strip().lstrip('@')}"
     if norm not in cfg.profiles:
         raise HTTPException(status_code=404, detail=f"Model profile not found: {norm}")
@@ -1179,19 +1144,23 @@ async def delete_model_profile(profile_name: str, request: Request) -> ModelsCon
         assignments=cfg.assignments,
         policies=cfg.policies,
     )
-    save_models_config(updated, st.config_dir / "models.yaml")
+    await store.save_models(user_id, updated)
     return updated
 
 
 @api_router.get("/settings/autonomy", response_model=AutonomyConfig)
 async def get_settings_autonomy(request: Request) -> AutonomyConfig:
-    return _load_project(_state(request).project_dir).autonomy
+    st = _state(request)
+    proj = await st.resolve_user_store().load_project(_current_user_id(request))
+    return proj.autonomy
 
 
 @api_router.put("/settings/autonomy", response_model=AutonomyConfig)
 async def update_settings_autonomy(body: AutonomyUpdate, request: Request) -> AutonomyConfig:
     st = _state(request)
-    proj = _load_project(st.project_dir)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    proj = await store.load_project(user_id)
     updates: dict[str, Any] = {}
     if body.preset is not None:
         updates["preset"] = body.preset
@@ -1201,13 +1170,15 @@ async def update_settings_autonomy(body: AutonomyUpdate, request: Request) -> Au
         updates["confidence_threshold"] = body.confidence_threshold
     new_autonomy = proj.autonomy.model_copy(update=updates)
     updated_proj = proj.model_copy(update={"autonomy": new_autonomy})
-    save_project_config(updated_proj, st.project_dir / ".foundry" / "project.yaml")
+    await store.save_project(user_id, updated_proj)
     return new_autonomy
 
 
 @api_router.get("/settings/data-policy", response_model=DataPolicyConfig)
 async def get_settings_data_policy(request: Request) -> DataPolicyConfig:
-    return _load_project(_state(request).project_dir).data_policy
+    st = _state(request)
+    proj = await st.resolve_user_store().load_project(_current_user_id(request))
+    return proj.data_policy
 
 
 @api_router.put("/settings/data-policy", response_model=DataPolicyConfig)
@@ -1216,7 +1187,9 @@ async def update_settings_data_policy(
     request: Request,
 ) -> DataPolicyConfig:
     st = _state(request)
-    proj = _load_project(st.project_dir)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    proj = await store.load_project(user_id)
     new_policy = DataPolicyConfig(
         allow_free_tier=(
             body.allow_free_tier
@@ -1230,77 +1203,58 @@ async def update_settings_data_policy(
         ),
     )
     updated_proj = proj.model_copy(update={"data_policy": new_policy})
-    save_project_config(updated_proj, st.project_dir / ".foundry" / "project.yaml")
+    await store.save_project(user_id, updated_proj)
     return new_policy
 
 
 @api_router.get("/settings/runtime", response_model=RuntimeSettingsResponse)
 async def get_settings_runtime(request: Request) -> RuntimeSettingsResponse:
-    cfg = _load_foundry(_state(request).config_dir)
+    st = _state(request)
+    if st.storage_mode == "db":
+        cfg = default_foundry_config()
+        secrets_backends: list[SecretBackendKind] = ["cloud_encrypted"]
+    else:
+        foundry_path = st.config_dir / "foundry.yaml"
+        cfg = (
+            load_foundry_config(foundry_path)
+            if foundry_path.is_file()
+            else default_foundry_config()
+        )
+        secrets_backends = list(cfg.secrets.backend_order)
     return RuntimeSettingsResponse(
         server=cfg.server,
         runtime=cfg.runtime,
         embeddings=cfg.embeddings,
         observability=cfg.observability,
         budgets=cfg.budgets,
-        secrets_backends=list(cfg.secrets.backend_order),
-    )
-
-
-def _build_keys_status(st: DaemonState) -> ApiKeysStatusResponse:
-    vault, vault_path, resolved_passphrase = _open_vault(st)
-    backend = vault.active_backend
-    vault_unlocked = backend == "keyring" or bool(resolved_passphrase)
-    registry = _load_keys_registry(st.config_dir)
-    roster = _load_roster(st.config_dir)
-    assigned_map: dict[str, list[str]] = defaultdict(list)
-    for slot in roster.agents:
-        if slot.api_key_var:
-            assigned_map[slot.api_key_var].append(slot.name)
-
-    keys = [
-        ApiKeyPublicRecord(
-            name=entry.name,
-            provider=entry.provider,
-            provider_label=_provider_label(entry.provider),
-            key_ref=entry.key_ref,
-            masked_preview=entry.masked_preview,
-            backend=entry.backend,
-            assigned_agents=assigned_map.get(entry.name, []),
-            created_at=entry.created_at,
-        )
-        for entry in registry.keys
-    ]
-    return ApiKeysStatusResponse(
-        backend=backend,
-        vault_unlocked=vault_unlocked,
-        vault_exists=vault_path.exists(),
-        keys=keys,
+        secrets_backends=secrets_backends,
     )
 
 
 @api_router.get("/settings/keys", response_model=ApiKeysStatusResponse)
 async def get_settings_keys(request: Request) -> ApiKeysStatusResponse:
-    return _build_keys_status(_state(request))
+    st = _state(request)
+    return await st.resolve_user_store().get_keys_status(_current_user_id(request))
 
 
 @api_router.post("/settings/keys/{key_name}/models", response_model=KeyModelsResponse)
 async def discover_settings_key_models(key_name: str, request: Request) -> KeyModelsResponse:
     st = _state(request)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
     try:
         norm_name = normalize_api_key_var_name(key_name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    registry = _load_keys_registry(st.config_dir)
+    registry = await store.load_keys_registry(user_id)
     target = next((item for item in registry.keys if item.name == norm_name), None)
     if target is None:
         raise HTTPException(status_code=404, detail=f"API key variable not found: {norm_name}")
 
     secret: str | None = None
-    vault, _, _ = _open_vault(st)
     try:
-        secret = vault.get_secret(target.key_ref, allow_env_fallback=True)
+        secret = await store.get_decrypted_secret(user_id, target.name, target.key_ref)
     except VaultError:
         secret = None
 
@@ -1315,8 +1269,11 @@ async def discover_settings_key_models(key_name: str, request: Request) -> KeyMo
     )
 
 
-async def _build_openai_subscription_status(st: DaemonState) -> OpenAISubscriptionStatusResponse:
-    models_cfg = ensure_subscription_provider(_load_models(st.config_dir))
+async def _build_openai_subscription_status(
+    store: UserConfigStore,
+    user_id: str,
+) -> OpenAISubscriptionStatusResponse:
+    models_cfg = ensure_subscription_provider(await store.load_models(user_id))
     installed, cli_path, cli_version = await detect_codex_cli()
     cat = get_provider_catalog_entry("openai_codex_cli")
     return OpenAISubscriptionStatusResponse(
@@ -1336,7 +1293,11 @@ async def _build_openai_subscription_status(st: DaemonState) -> OpenAISubscripti
 
 @api_router.get("/settings/subscriptions/openai", response_model=OpenAISubscriptionStatusResponse)
 async def get_openai_subscription_status(request: Request) -> OpenAISubscriptionStatusResponse:
-    return await _build_openai_subscription_status(_state(request))
+    st = _state(request)
+    return await _build_openai_subscription_status(
+        st.resolve_user_store(),
+        _current_user_id(request),
+    )
 
 
 @api_router.put("/settings/subscriptions/openai", response_model=OpenAISubscriptionStatusResponse)
@@ -1345,13 +1306,15 @@ async def update_openai_subscription_status(
     request: Request,
 ) -> OpenAISubscriptionStatusResponse:
     st = _state(request)
-    cfg = ensure_subscription_provider(_load_models(st.config_dir))
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    cfg = ensure_subscription_provider(await store.load_models(user_id))
     updated_policies = cfg.policies.model_copy(
         update={"allow_openai_subscription_cli": body.enabled}
     )
     updated = cfg.model_copy(update={"policies": updated_policies})
-    save_models_config(updated, st.config_dir / "models.yaml")
-    return await _build_openai_subscription_status(st)
+    await store.save_models(user_id, updated)
+    return await _build_openai_subscription_status(store, user_id)
 
 
 @api_router.post("/settings/test-connection", response_model=TestConnectionResponse)
@@ -1360,9 +1323,11 @@ async def test_settings_connection(
     request: Request,
 ) -> TestConnectionResponse:
     st = _state(request)
-    models_cfg = ensure_subscription_provider(_load_models(st.config_dir))
-    proj_cfg = _load_project(st.project_dir)
-    vault, _, _ = _open_vault(st)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    models_cfg = ensure_subscription_provider(await store.load_models(user_id))
+    proj_cfg = await store.load_project(user_id)
+    secret_reader = await store.build_secret_reader(user_id)
     model_id = body.model.strip()
 
     if body.auth_source == "openai_subscription":
@@ -1382,7 +1347,7 @@ async def test_settings_connection(
             norm_key = normalize_api_key_var_name(body.api_key_var)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        registry = _load_keys_registry(st.config_dir)
+        registry = await store.load_keys_registry(user_id)
         key_entry = next((k for k in registry.keys if k.name == norm_key), None)
         if key_entry is None:
             raise HTTPException(status_code=404, detail=f"API key variable not found: {norm_key}")
@@ -1401,7 +1366,7 @@ async def test_settings_connection(
 
     gateway = ModelGateway(
         models_cfg,
-        vault=vault,
+        vault=secret_reader,
         data_policy=proj_cfg.data_policy,
     )
     gw_req = GatewayRequest(
@@ -1441,14 +1406,11 @@ async def unlock_settings_vault(
     request: Request,
 ) -> ApiKeysStatusResponse:
     st = _state(request)
-    vault, vault_path, _ = _open_vault(st, body.passphrase)
-    if vault.active_backend == "encrypted_vault" and vault_path.exists():
-        try:
-            _ = vault.list_keys()
-        except VaultError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-    st.vault_passphrase = body.passphrase
-    return _build_keys_status(st)
+    store = st.resolve_user_store()
+    try:
+        return await store.unlock_vault(_current_user_id(request), body.passphrase)
+    except VaultError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @api_router.post("/settings/keys", response_model=ApiKeyPublicRecord)
@@ -1457,84 +1419,38 @@ async def upsert_settings_key(
     request: Request,
 ) -> ApiKeyPublicRecord:
     st = _state(request)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
     try:
-        norm_name = normalize_api_key_var_name(body.name)
-    except ValueError as exc:
+        return await store.upsert_key(
+            user_id,
+            name=body.name,
+            secret=body.secret,
+            provider=body.provider,
+            passphrase=body.passphrase,
+        )
+    except (ValueError, VaultError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    cleaned_secret = body.secret.strip()
-    if not cleaned_secret:
-        raise HTTPException(status_code=400, detail="API key secret cannot be empty")
-
-    vault, _, _ = _open_vault(st, body.passphrase)
-    key_ref = f"vault:var_{norm_name.lower()}"
-    try:
-        backend = vault.set_secret(key_ref, cleaned_secret)
-    except VaultError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    if body.passphrase:
-        st.vault_passphrase = body.passphrase
-
-    raw_provider = body.provider.strip().lower() or "custom"
-    cat = get_provider_catalog_entry(raw_provider)
-    norm_provider = cat.id if cat is not None else raw_provider
-
-    registry = _load_keys_registry(st.config_dir)
-    entry = ApiKeyEntry(
-        name=norm_name,
-        provider=norm_provider,
-        key_ref=key_ref,
-        masked_preview=_mask_secret(cleaned_secret),
-        backend=backend,
-    )
-    remaining = [item for item in registry.keys if item.name != norm_name]
-    remaining.append(entry)
-    remaining.sort(key=lambda item: item.name)
-    save_api_keys_registry(
-        ApiKeysRegistryConfig(keys=remaining),
-        st.config_dir / "api_keys.yaml",
-    )
-
-    roster = _load_roster(st.config_dir)
-    assigned = [slot.name for slot in roster.agents if slot.api_key_var == norm_name]
-    return ApiKeyPublicRecord(
-        name=entry.name,
-        provider=entry.provider,
-        provider_label=_provider_label(entry.provider),
-        key_ref=entry.key_ref,
-        masked_preview=entry.masked_preview,
-        backend=entry.backend,
-        assigned_agents=assigned,
-        created_at=entry.created_at,
-    )
 
 
 @api_router.delete("/settings/keys/{key_name}")
 async def delete_settings_key(key_name: str, request: Request) -> dict[str, str]:
     st = _state(request)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
     try:
         norm_name = normalize_api_key_var_name(key_name)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    registry = _load_keys_registry(st.config_dir)
-    target = next((item for item in registry.keys if item.name == norm_name), None)
-    if target is None:
-        raise HTTPException(status_code=404, detail=f"API key variable not found: {norm_name}")
-
-    vault, _, _ = _open_vault(st)
     try:
-        vault.delete_secret(target.key_ref)
+        deleted = await store.delete_key(user_id, norm_name)
     except VaultError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not deleted:
+        raise HTTPException(status_code=404, detail=f"API key variable not found: {norm_name}")
 
-    save_api_keys_registry(
-        ApiKeysRegistryConfig(keys=[item for item in registry.keys if item.name != norm_name]),
-        st.config_dir / "api_keys.yaml",
-    )
-
-    roster = _load_roster(st.config_dir)
+    roster = await store.load_roster(user_id)
     updated_agents = [
         slot.model_copy(
             update={"auth_source": "profile_default", "api_key_var": None, "model_name": None}
@@ -1543,19 +1459,17 @@ async def delete_settings_key(key_name: str, request: Request) -> dict[str, str]
         else slot
         for slot in roster.agents
     ]
-    save_agent_roster_config(
-        AgentRosterConfig(agents=updated_agents),
-        st.config_dir / "agents.yaml",
-    )
+    await store.save_roster(user_id, AgentRosterConfig(agents=updated_agents))
     return {"deleted": norm_name}
 
 
-def _validate_slot_refs(
-    st: DaemonState,
+async def _validate_slot_refs(
+    store: UserConfigStore,
+    user_id: str,
     slot: AgentSlotConfig,
     existing_slots: list[AgentSlotConfig],
 ) -> None:
-    models_cfg = ensure_subscription_provider(_load_models(st.config_dir))
+    models_cfg = ensure_subscription_provider(await store.load_models(user_id))
     if slot.model_profile not in models_cfg.profiles:
         raise HTTPException(
             status_code=400,
@@ -1567,7 +1481,7 @@ def _validate_slot_refs(
                 status_code=400,
                 detail="api_key_var is required when auth_source is 'api_key'",
             )
-        registry = _load_keys_registry(st.config_dir)
+        registry = await store.load_keys_registry(user_id)
         key_entry = next((k for k in registry.keys if k.name == slot.api_key_var), None)
         if key_entry is None:
             raise HTTPException(
@@ -1613,7 +1527,8 @@ def _validate_slot_refs(
 
 @api_router.get("/settings/agents", response_model=AgentRosterConfig)
 async def get_settings_agents(request: Request) -> AgentRosterConfig:
-    return _load_roster(_state(request).config_dir)
+    st = _state(request)
+    return await st.resolve_user_store().load_roster(_current_user_id(request))
 
 
 @api_router.post("/settings/agents", response_model=AgentRosterConfig)
@@ -1622,7 +1537,9 @@ async def create_settings_agent(
     request: Request,
 ) -> AgentRosterConfig:
     st = _state(request)
-    roster = _load_roster(st.config_dir)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    roster = await store.load_roster(user_id)
     slot_id = f"l{body.layer}_{str(ULID()).lower()[:8]}"
     try:
         slot = AgentSlotConfig(
@@ -1641,9 +1558,9 @@ async def create_settings_agent(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    _validate_slot_refs(st, slot, roster.agents)
+    await _validate_slot_refs(store, user_id, slot, roster.agents)
     updated = AgentRosterConfig(agents=[*roster.agents, slot])
-    save_agent_roster_config(updated, st.config_dir / "agents.yaml")
+    await store.save_roster(user_id, updated)
     return updated
 
 
@@ -1654,7 +1571,9 @@ async def update_settings_agent(
     request: Request,
 ) -> AgentRosterConfig:
     st = _state(request)
-    roster = _load_roster(st.config_dir)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    roster = await store.load_roster(user_id)
     current = next((item for item in roster.agents if item.id == agent_id), None)
     if current is None:
         raise HTTPException(status_code=404, detail=f"Agent slot not found: {agent_id}")
@@ -1698,17 +1617,19 @@ async def update_settings_agent(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    _validate_slot_refs(st, updated_slot, roster.agents)
+    await _validate_slot_refs(store, user_id, updated_slot, roster.agents)
     new_list = [updated_slot if item.id == agent_id else item for item in roster.agents]
     updated = AgentRosterConfig(agents=new_list)
-    save_agent_roster_config(updated, st.config_dir / "agents.yaml")
+    await store.save_roster(user_id, updated)
     return updated
 
 
 @api_router.delete("/settings/agents/{agent_id}", response_model=AgentRosterConfig)
 async def delete_settings_agent(agent_id: str, request: Request) -> AgentRosterConfig:
     st = _state(request)
-    roster = _load_roster(st.config_dir)
+    user_id = _current_user_id(request)
+    store = st.resolve_user_store()
+    roster = await store.load_roster(user_id)
     if not any(item.id == agent_id for item in roster.agents):
         raise HTTPException(status_code=404, detail=f"Agent slot not found: {agent_id}")
 
@@ -1722,7 +1643,7 @@ async def delete_settings_agent(agent_id: str, request: Request) -> AgentRosterC
             remaining.append(item)
 
     updated = AgentRosterConfig(agents=remaining)
-    save_agent_roster_config(updated, st.config_dir / "agents.yaml")
+    await store.save_roster(user_id, updated)
     return updated
 
 

@@ -29,6 +29,7 @@ from foundry.blackboard.models import (
     ContractVersionRow,
     DecisionRecord,
     DecisionRow,
+    EncryptedApiKeyRecord,
     EventRow,
     FeatureRecord,
     FeatureRow,
@@ -50,6 +51,9 @@ from foundry.blackboard.models import (
     TaskStatus,
     TaskWriteSetRow,
     ThreadRow,
+    UserApiKeyRow,
+    UserSettingsRecord,
+    UserSettingsRow,
     WriteReservationRecord,
     WriteReservationRow,
 )
@@ -76,6 +80,7 @@ def _to_run_dto(row: RunRow) -> RunRecord:
     return RunRecord(
         id=row.id,
         project_id=row.project_id,
+        owner_user_id=row.owner_user_id,
         phase=row.phase,
         budget_usd=float(row.budget_usd),
         spent_usd=float(row.spent_usd),
@@ -261,6 +266,30 @@ def _to_llm_call_dto(row: LlmCallRow) -> LlmCallRecord:
     )
 
 
+def _to_user_settings_dto(row: UserSettingsRow) -> UserSettingsRecord:
+    return UserSettingsRecord(
+        user_id=row.user_id,
+        models_json=dict(row.models_json),
+        agents_json=dict(row.agents_json),
+        project_json=dict(row.project_json),
+        updated_at=row.updated_at,
+    )
+
+
+def _to_encrypted_api_key_dto(row: UserApiKeyRow) -> EncryptedApiKeyRecord:
+    return EncryptedApiKeyRecord(
+        user_id=row.user_id,
+        key_name=row.key_name,
+        provider=row.provider,
+        key_ref=row.key_ref,
+        masked_preview=row.masked_preview,
+        ciphertext=row.ciphertext,
+        key_version=int(row.key_version),
+        created_at=row.created_at,
+        updated_at=row.updated_at,
+    )
+
+
 @runtime_checkable
 class BlackboardRepository(Protocol):
     """Typed storage + transactional outbox contract for Foundry Blackboard state."""
@@ -273,11 +302,17 @@ class BlackboardRepository(Protocol):
         data_policy: dict[str, Any] | None = None,
         run_id: str | None = None,
         phase: str = "planning",
+        owner_user_id: str | None = None,
     ) -> RunRecord: ...
 
     async def get_run(self, run_id: str) -> RunRecord: ...
 
-    async def list_runs(self, project_id: str | None = None) -> list[RunRecord]: ...
+    async def list_runs(
+        self,
+        project_id: str | None = None,
+        *,
+        owner_user_id: str | None = None,
+    ) -> list[RunRecord]: ...
 
     async def delete_run(self, run_id: str) -> None: ...
 
@@ -625,6 +660,39 @@ class BlackboardRepository(Protocol):
         run_id: str | None = None,
     ) -> list[BlackboardEvent]: ...
 
+    async def get_user_settings(self, user_id: str) -> UserSettingsRecord | None: ...
+
+    async def upsert_user_settings(
+        self,
+        user_id: str,
+        *,
+        models_json: dict[str, Any] | None = None,
+        agents_json: dict[str, Any] | None = None,
+        project_json: dict[str, Any] | None = None,
+    ) -> UserSettingsRecord: ...
+
+    async def list_user_api_keys(self, user_id: str) -> list[EncryptedApiKeyRecord]: ...
+
+    async def get_user_api_key(
+        self,
+        user_id: str,
+        key_name: str,
+    ) -> EncryptedApiKeyRecord | None: ...
+
+    async def upsert_user_api_key(
+        self,
+        *,
+        user_id: str,
+        key_name: str,
+        provider: str,
+        key_ref: str,
+        masked_preview: str,
+        ciphertext: str,
+        key_version: int = 1,
+    ) -> EncryptedApiKeyRecord: ...
+
+    async def delete_user_api_key(self, user_id: str, key_name: str) -> bool: ...
+
 
 class PostgresBlackboardRepository:
     """Async SQLAlchemy 2 + asyncpg Blackboard repository with transactional outbox."""
@@ -640,12 +708,14 @@ class PostgresBlackboardRepository:
         data_policy: dict[str, Any] | None = None,
         run_id: str | None = None,
         phase: str = "planning",
+        owner_user_id: str | None = None,
     ) -> RunRecord:
         rid = run_id or _new_id("run")
         async with self._db.session_factory() as s, s.begin():
             row = RunRow(
                 id=rid,
                 project_id=project_id,
+                owner_user_id=owner_user_id,
                 phase=phase,
                 budget_usd=budget_usd,
                 spent_usd=0.0,
@@ -673,11 +743,18 @@ class PostgresBlackboardRepository:
                 raise NotFoundError(f"Run not found: {run_id}")
             return _to_run_dto(row)
 
-    async def list_runs(self, project_id: str | None = None) -> list[RunRecord]:
+    async def list_runs(
+        self,
+        project_id: str | None = None,
+        *,
+        owner_user_id: str | None = None,
+    ) -> list[RunRecord]:
         async with self._db.session_factory() as s:
             stmt = select(RunRow)
             if project_id is not None:
                 stmt = stmt.where(RunRow.project_id == project_id)
+            if owner_user_id is not None:
+                stmt = stmt.where(RunRow.owner_user_id == owner_user_id)
             stmt = stmt.order_by(RunRow.started_at.desc(), RunRow.id.desc())
             rows = (await s.scalars(stmt)).all()
             return [_to_run_dto(r) for r in rows]
@@ -2049,6 +2126,131 @@ class PostgresBlackboardRepository:
             rows = (await s.scalars(stmt)).all()
             return [_to_event_dto(r) for r in rows]
 
+    async def get_user_settings(self, user_id: str) -> UserSettingsRecord | None:
+        async with self._db.session_factory() as s:
+            row = await s.get(UserSettingsRow, user_id)
+            return _to_user_settings_dto(row) if row is not None else None
+
+    async def upsert_user_settings(
+        self,
+        user_id: str,
+        *,
+        models_json: dict[str, Any] | None = None,
+        agents_json: dict[str, Any] | None = None,
+        project_json: dict[str, Any] | None = None,
+    ) -> UserSettingsRecord:
+        async with self._db.session_factory() as s, s.begin():
+            now = datetime.now(UTC)
+            existing = await s.get(UserSettingsRow, user_id)
+            merged_models = (
+                dict(models_json)
+                if models_json is not None
+                else (dict(existing.models_json) if existing is not None else {})
+            )
+            merged_agents = (
+                dict(agents_json)
+                if agents_json is not None
+                else (dict(existing.agents_json) if existing is not None else {})
+            )
+            merged_project = (
+                dict(project_json)
+                if project_json is not None
+                else (dict(existing.project_json) if existing is not None else {})
+            )
+            stmt = (
+                pg_insert(UserSettingsRow)
+                .values(
+                    user_id=user_id,
+                    models_json=merged_models,
+                    agents_json=merged_agents,
+                    project_json=merged_project,
+                    updated_at=now,
+                )
+                .on_conflict_do_update(
+                    index_elements=["user_id"],
+                    set_={
+                        "models_json": merged_models,
+                        "agents_json": merged_agents,
+                        "project_json": merged_project,
+                        "updated_at": now,
+                    },
+                )
+                .returning(UserSettingsRow)
+            )
+            row = (await s.scalars(stmt)).one()
+            return _to_user_settings_dto(row)
+
+    async def list_user_api_keys(self, user_id: str) -> list[EncryptedApiKeyRecord]:
+        async with self._db.session_factory() as s:
+            stmt = (
+                select(UserApiKeyRow)
+                .where(UserApiKeyRow.user_id == user_id)
+                .order_by(UserApiKeyRow.key_name)
+            )
+            rows = (await s.scalars(stmt)).all()
+            return [_to_encrypted_api_key_dto(r) for r in rows]
+
+    async def get_user_api_key(
+        self,
+        user_id: str,
+        key_name: str,
+    ) -> EncryptedApiKeyRecord | None:
+        async with self._db.session_factory() as s:
+            row = await s.get(UserApiKeyRow, (user_id, key_name))
+            return _to_encrypted_api_key_dto(row) if row is not None else None
+
+    async def upsert_user_api_key(
+        self,
+        *,
+        user_id: str,
+        key_name: str,
+        provider: str,
+        key_ref: str,
+        masked_preview: str,
+        ciphertext: str,
+        key_version: int = 1,
+    ) -> EncryptedApiKeyRecord:
+        async with self._db.session_factory() as s, s.begin():
+            now = datetime.now(UTC)
+            stmt = (
+                pg_insert(UserApiKeyRow)
+                .values(
+                    user_id=user_id,
+                    key_name=key_name,
+                    provider=provider,
+                    key_ref=key_ref,
+                    masked_preview=masked_preview,
+                    ciphertext=ciphertext,
+                    key_version=key_version,
+                    created_at=now,
+                    updated_at=now,
+                )
+                .on_conflict_do_update(
+                    index_elements=["user_id", "key_name"],
+                    set_={
+                        "provider": provider,
+                        "key_ref": key_ref,
+                        "masked_preview": masked_preview,
+                        "ciphertext": ciphertext,
+                        "key_version": key_version,
+                        "updated_at": now,
+                    },
+                )
+                .returning(UserApiKeyRow)
+            )
+            row = (await s.scalars(stmt)).one()
+            return _to_encrypted_api_key_dto(row)
+
+    async def delete_user_api_key(self, user_id: str, key_name: str) -> bool:
+        async with self._db.session_factory() as s, s.begin():
+            res = await s.execute(
+                delete(UserApiKeyRow).where(
+                    UserApiKeyRow.user_id == user_id,
+                    UserApiKeyRow.key_name == key_name,
+                )
+            )
+            return _rowcount(res) > 0
+
 
 class InMemoryBlackboardRepository:
     """In-memory BlackboardRepository preserving optimistic locking & monotonic publish_seq."""
@@ -2078,6 +2280,8 @@ class InMemoryBlackboardRepository:
         self._next_event_id = 1
         self._next_publish_seq = 1
         self._next_llm_id = 1
+        self._user_settings: dict[str, UserSettingsRecord] = {}
+        self._user_api_keys: dict[tuple[str, str], EncryptedApiKeyRecord] = {}
         self._on_change_callbacks: list[Any] = []
 
     def _save_hook(self) -> None:
@@ -2113,12 +2317,14 @@ class InMemoryBlackboardRepository:
         data_policy: dict[str, Any] | None = None,
         run_id: str | None = None,
         phase: str = "planning",
+        owner_user_id: str | None = None,
     ) -> RunRecord:
         async with self._lock:
             rid = run_id or _new_id("run")
             rec = RunRecord(
                 id=rid,
                 project_id=project_id,
+                owner_user_id=owner_user_id,
                 phase=phase,
                 budget_usd=budget_usd,
                 spent_usd=0.0,
@@ -2142,8 +2348,18 @@ class InMemoryBlackboardRepository:
             raise NotFoundError(f"Run not found: {run_id}")
         return self._runs[run_id]
 
-    async def list_runs(self, project_id: str | None = None) -> list[RunRecord]:
-        items = [r for r in self._runs.values() if project_id is None or r.project_id == project_id]
+    async def list_runs(
+        self,
+        project_id: str | None = None,
+        *,
+        owner_user_id: str | None = None,
+    ) -> list[RunRecord]:
+        items = [
+            r
+            for r in self._runs.values()
+            if (project_id is None or r.project_id == project_id)
+            and (owner_user_id is None or r.owner_user_id == owner_user_id)
+        ]
         items.sort(key=lambda r: (r.started_at, r.id), reverse=True)
         return items
 
@@ -3249,6 +3465,91 @@ class InMemoryBlackboardRepository:
         items.sort(key=lambda e: int(e.publish_seq or 0))
         return items
 
+    async def get_user_settings(self, user_id: str) -> UserSettingsRecord | None:
+        return self._user_settings.get(user_id)
+
+    async def upsert_user_settings(
+        self,
+        user_id: str,
+        *,
+        models_json: dict[str, Any] | None = None,
+        agents_json: dict[str, Any] | None = None,
+        project_json: dict[str, Any] | None = None,
+    ) -> UserSettingsRecord:
+        async with self._lock:
+            existing = self._user_settings.get(user_id)
+            rec = UserSettingsRecord(
+                user_id=user_id,
+                models_json=(
+                    dict(models_json)
+                    if models_json is not None
+                    else (dict(existing.models_json) if existing is not None else {})
+                ),
+                agents_json=(
+                    dict(agents_json)
+                    if agents_json is not None
+                    else (dict(existing.agents_json) if existing is not None else {})
+                ),
+                project_json=(
+                    dict(project_json)
+                    if project_json is not None
+                    else (dict(existing.project_json) if existing is not None else {})
+                ),
+                updated_at=datetime.now(UTC),
+            )
+            self._user_settings[user_id] = rec
+            self._save_hook()
+            return rec
+
+    async def list_user_api_keys(self, user_id: str) -> list[EncryptedApiKeyRecord]:
+        items = [rec for (uid, _), rec in self._user_api_keys.items() if uid == user_id]
+        items.sort(key=lambda item: item.key_name)
+        return items
+
+    async def get_user_api_key(
+        self,
+        user_id: str,
+        key_name: str,
+    ) -> EncryptedApiKeyRecord | None:
+        return self._user_api_keys.get((user_id, key_name))
+
+    async def upsert_user_api_key(
+        self,
+        *,
+        user_id: str,
+        key_name: str,
+        provider: str,
+        key_ref: str,
+        masked_preview: str,
+        ciphertext: str,
+        key_version: int = 1,
+    ) -> EncryptedApiKeyRecord:
+        async with self._lock:
+            now = datetime.now(UTC)
+            existing = self._user_api_keys.get((user_id, key_name))
+            rec = EncryptedApiKeyRecord(
+                user_id=user_id,
+                key_name=key_name,
+                provider=provider,
+                key_ref=key_ref,
+                masked_preview=masked_preview,
+                ciphertext=ciphertext,
+                key_version=key_version,
+                created_at=existing.created_at if existing is not None else now,
+                updated_at=now,
+            )
+            self._user_api_keys[(user_id, key_name)] = rec
+            self._save_hook()
+            return rec
+
+    async def delete_user_api_key(self, user_id: str, key_name: str) -> bool:
+        async with self._lock:
+            removed = self._user_api_keys.pop((user_id, key_name), None)
+            if removed is None:
+                return False
+            self._save_hook()
+            return True
+
 
 class JsonFileBlackboardRepository(InMemoryBlackboardRepository):
     """Disk-persisted Blackboard repository for stateless CLI tests without Postgres."""
@@ -3305,6 +3606,14 @@ class JsonFileBlackboardRepository(InMemoryBlackboardRepository):
         self._next_event_id = int(raw.get("next_event_id", 1))
         self._next_publish_seq = int(raw.get("next_publish_seq", 1))
         self._next_llm_id = int(raw.get("next_llm_id", 1))
+        self._user_settings = {
+            uid: UserSettingsRecord.model_validate(val)
+            for uid, val in raw.get("user_settings", {}).items()
+        }
+        self._user_api_keys = {
+            (k.split("::", 1)[0], k.split("::", 1)[1]): EncryptedApiKeyRecord.model_validate(val)
+            for k, val in raw.get("user_api_keys", {}).items()
+        }
 
     def _save_hook(self) -> None:
         payload = {
@@ -3344,6 +3653,13 @@ class JsonFileBlackboardRepository(InMemoryBlackboardRepository):
             "next_event_id": self._next_event_id,
             "next_publish_seq": self._next_publish_seq,
             "next_llm_id": self._next_llm_id,
+            "user_settings": {
+                uid: rec.model_dump(mode="json") for uid, rec in self._user_settings.items()
+            },
+            "user_api_keys": {
+                f"{uid}::{kname}": rec.model_dump(mode="json")
+                for (uid, kname), rec in self._user_api_keys.items()
+            },
         }
         self._state_file.parent.mkdir(parents=True, exist_ok=True)
         self._state_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")

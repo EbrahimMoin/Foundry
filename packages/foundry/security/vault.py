@@ -6,11 +6,13 @@ import base64
 import json
 import os
 import stat
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol, runtime_checkable
 
 from cryptography.fernet import Fernet, InvalidToken
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 VAULT_SERVICE_NAME = "foundry-dev"
@@ -35,6 +37,89 @@ class VaultError(Exception):
 def _derive_fernet_key(passphrase: str, salt: bytes) -> bytes:
     kdf = Scrypt(salt=salt, length=32, n=2**14, r=8, p=1)
     return base64.urlsafe_b64encode(kdf.derive(passphrase.encode("utf-8")))
+
+
+def _derive_hkdf_fernet_key(master_key: str, salt: bytes) -> bytes:
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        info=b"foundry:user_api_key:v1",
+    )
+    return base64.urlsafe_b64encode(hkdf.derive(master_key.encode("utf-8")))
+
+
+@runtime_checkable
+class SecretReader(Protocol):
+    """Read-only interface consumed by ModelGateway and first-party SDK transports."""
+
+    def get_secret(self, name: str, *, allow_env_fallback: bool = True) -> str | None: ...
+
+
+class MappingSecretReader:
+    """In-memory per-request SecretReader (never touches disk or leaks host env by default)."""
+
+    def __init__(
+        self,
+        secrets: Mapping[str, str],
+        *,
+        allow_env_fallback: bool = False,
+    ) -> None:
+        self._secrets: dict[str, str] = {
+            k.removeprefix("vault:"): v for k, v in secrets.items() if v
+        }
+        self._allow_env_fallback = allow_env_fallback
+
+    def get_secret(self, name: str, *, allow_env_fallback: bool = True) -> str | None:
+        key_name = name.removeprefix("vault:")
+        if key_name in self._secrets:
+            return self._secrets[key_name]
+        if self._allow_env_fallback and allow_env_fallback:
+            env_var = _ENV_FALLBACK_MAP.get(key_name) or f"FOUNDRY_KEY_{key_name.upper()}"
+            env_val = os.environ.get(env_var)
+            if env_val:
+                return env_val
+        return None
+
+
+class ServerSecretCipher:
+    """Envelope-encrypts per-user API keys using `FOUNDRY_MASTER_KEY` + HKDF-SHA256 + Fernet."""
+
+    def __init__(self, master_key: str | None = None) -> None:
+        resolved = master_key if master_key is not None else os.environ.get("FOUNDRY_MASTER_KEY")
+        if not resolved or not resolved.strip():
+            raise VaultError("FOUNDRY_MASTER_KEY is required for cloud encrypted API key storage.")
+        self._master_key = resolved.strip()
+
+    def encrypt(self, plaintext: str) -> str:
+        if not plaintext or not plaintext.strip():
+            raise VaultError("Secret value cannot be empty")
+        salt = os.urandom(16)
+        fernet = Fernet(_derive_hkdf_fernet_key(self._master_key, salt))
+        ciphertext = fernet.encrypt(plaintext.encode("utf-8")).decode("utf-8")
+        envelope = {
+            "v": 1,
+            "kdf": "hkdf-sha256",
+            "salt": base64.b64encode(salt).decode("ascii"),
+            "ct": ciphertext,
+        }
+        return json.dumps(envelope, separators=(",", ":"))
+
+    def decrypt(self, envelope_str: str) -> str:
+        try:
+            envelope = json.loads(envelope_str)
+            if int(envelope.get("v", 0)) != 1 or envelope.get("kdf") != "hkdf-sha256":
+                raise VaultError("Unsupported server secret envelope format")
+            salt = base64.b64decode(envelope["salt"])
+            token = str(envelope["ct"]).encode("utf-8")
+            fernet = Fernet(_derive_hkdf_fernet_key(self._master_key, salt))
+            return fernet.decrypt(token).decode("utf-8")
+        except InvalidToken as exc:
+            raise VaultError("Failed to decrypt API key with configured master key") from exc
+        except VaultError:
+            raise
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise VaultError(f"Corrupted server secret envelope: {exc}") from exc
 
 
 def _probe_keyring() -> bool:

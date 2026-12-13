@@ -18,6 +18,7 @@ from rich.table import Table
 
 from foundry.agents.single import ReplayMockSandboxProvider, SingleAgentRunner
 from foundry.api import DaemonState, create_app
+from foundry.api.user_store import DatabaseUserStore
 from foundry.blackboard import (
     BlackboardDB,
     BlackboardRepository,
@@ -25,7 +26,9 @@ from foundry.blackboard import (
     EventRelay,
     JsonFileBlackboardRepository,
     PostgresBlackboardRepository,
+    is_local_docker_dsn,
     resolve_dsn,
+    resolve_unpooled_dsn,
     run_migrations,
 )
 from foundry.config.loader import (
@@ -46,7 +49,7 @@ from foundry.gateway.cassette import CassetteStore, MissPolicy
 from foundry.gateway.protocol import GatewayRequest, GatewayResponse
 from foundry.gateway.router import ModelGateway
 from foundry.sandbox import HeavyExecSemaphore, LocalDockerProvider, SandboxProvider
-from foundry.security.vault import CredentialVault, VaultError
+from foundry.security.vault import CredentialVault, ServerSecretCipher, VaultError
 from foundry.stack_packs import get_stack_pack
 from foundry.supervisor import (
     JsonFileCheckpointSaver,
@@ -1155,19 +1158,46 @@ def serve(
         ),
     ] = True,
     infra_dir: Annotated[Path | None, typer.Option(help="Path to infra directory")] = None,
+    storage_mode: Annotated[
+        Literal["auto", "local", "db"],
+        typer.Option(
+            help="Config/API-key persistence ('auto', 'local' YAML/vault, or 'db' Postgres)",
+        ),
+    ] = "auto",
 ) -> None:
     """Serve the Foundry Daemon HTTP API, WebSocket stream, and Dashboard v0.5."""
     import uvicorn
 
-    global_cfg = (
-        load_foundry_config(config_dir / "foundry.yaml")
-        if (config_dir / "foundry.yaml").exists()
-        else default_foundry_config()
-    )
+    resolved_project = project_dir or Path.cwd()
+    resolved_dsn = resolve_dsn(dsn) if state_file is None else None
+    is_local_docker = resolved_dsn is not None and is_local_docker_dsn(resolved_dsn)
+    should_manage_infra = manage_infra and state_file is None and dsn is None and is_local_docker
+
+    env_storage = os.environ.get("FOUNDRY_STORAGE_MODE", "").strip().lower()
+    if storage_mode == "db" or (storage_mode == "auto" and env_storage == "db"):
+        effective_storage: Literal["local", "db"] = "db"
+    elif storage_mode == "local" or (storage_mode == "auto" and env_storage == "local"):
+        effective_storage = "local"
+    elif (
+        storage_mode == "auto"
+        and state_file is None
+        and not is_local_docker
+        and bool(os.environ.get("FOUNDRY_MASTER_KEY"))
+    ):
+        effective_storage = "db"
+    else:
+        effective_storage = "local"
+
+    if effective_storage == "local":
+        global_cfg = (
+            load_foundry_config(config_dir / "foundry.yaml")
+            if (config_dir / "foundry.yaml").exists()
+            else default_foundry_config()
+        )
+    else:
+        global_cfg = default_foundry_config()
     bind_host = host or global_cfg.server.host
     bind_port = port or global_cfg.server.port
-    resolved_project = project_dir or Path.cwd()
-    should_manage_infra = manage_infra and state_file is None and dsn is None
     compose_path = _compose_file(infra_dir)
     infra_started = False
 
@@ -1186,7 +1216,14 @@ def serve(
         dispatcher = EventDispatcher(repo)
         relay = EventRelay(repo, dispatcher)
         decisions = DecisionService(repo)
-        listen_dsn = resolve_dsn(dsn) if state_file is None else None
+        listen_dsn = resolve_unpooled_dsn(dsn) if state_file is None else None
+        user_store: DatabaseUserStore | None = None
+        if effective_storage == "db":
+            user_store = DatabaseUserStore(
+                repo=repo,
+                cipher=ServerSecretCipher(),
+                default_project_name=resolved_project.name,
+            )
         daemon_state = DaemonState(
             repo=repo,
             dispatcher=dispatcher,
@@ -1198,9 +1235,14 @@ def serve(
             listen_dsn=listen_dsn,
             start_relay_in_lifespan=True,
             vault_passphrase=passphrase or os.environ.get("FOUNDRY_VAULT_PASSPHRASE"),
+            storage_mode=effective_storage,
+            user_store=user_store,
         )
         fastapi_app = create_app(daemon_state)
-        console.print(f"[green]Foundry Daemon listening at[/green] http://{bind_host}:{bind_port}")
+        console.print(
+            f"[green]Foundry Daemon listening at[/green] http://{bind_host}:{bind_port} "
+            f"[dim](storage={effective_storage})[/dim]"
+        )
         uvicorn.run(fastapi_app, host=bind_host, port=bind_port)
     finally:
         if infra_started:
