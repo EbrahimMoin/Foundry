@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AlertTriangle, Bot, KeyRound, Layers, MoreHorizontal } from "lucide-react";
 import {
   api,
+  isBackendWaking,
+  isCloudBackendConfigured,
   isDaemonOnline,
   isDemoMode,
   probeDaemonHealth,
@@ -57,7 +59,11 @@ function isTestProjectSlug(slug: string | undefined | null): boolean {
   return TEST_PROJECT_PREFIXES.some((prefix) => slug.startsWith(prefix));
 }
 
-export function App() {
+export interface AppProps {
+  accountSlot?: (collapsed: boolean) => ReactNode;
+}
+
+export function App({ accountSlot }: AppProps = {}) {
   const {
     preference: themePreference,
     systemTheme,
@@ -94,6 +100,7 @@ export function App() {
   const [lastSeq, setLastSeq] = useState(0);
   const [daemonOnline, setDaemonOnline] = useState(isDaemonOnline());
   const [demoMode, setDemoMode] = useState(isDemoMode());
+  const [wakingBackend, setWakingBackend] = useState(isBackendWaking());
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [section, setSection] = useState<PrimarySection>("stream");
@@ -199,10 +206,22 @@ export function App() {
     const unsub = subscribeConnectionMode((next) => {
       setDaemonOnline(next.daemonOnline);
       setDemoMode(next.demoMode);
+      setWakingBackend(next.wakingBackend);
     });
     void loadGlobal();
     return unsub;
   }, [loadGlobal]);
+
+  useEffect(() => {
+    if (!isCloudBackendConfigured() || daemonOnline || demoMode) return;
+    const timer = window.setInterval(async () => {
+      const ok = await probeDaemonHealth();
+      if (ok) {
+        void loadGlobal();
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [daemonOnline, demoMode, loadGlobal]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -714,6 +733,7 @@ export function App() {
         theme={theme}
         onToggleTheme={handleToggleTheme}
         onOpenSettings={() => openSettingsAt("general")}
+        accountSlot={accountSlot}
       />
 
       <main className="flex-1 min-w-0 flex flex-col h-full overflow-hidden relative">
@@ -786,7 +806,31 @@ export function App() {
           </button>
         </div>
 
-        {error && (
+        {isCloudBackendConfigured() && (!daemonOnline || wakingBackend) && !demoMode && (
+          <div
+            className="shrink-0 px-6 py-2 border-b flex items-center justify-between gap-3 text-[12px]"
+            style={{
+              backgroundColor: "var(--status-warn-bg)",
+              borderColor: "var(--status-warn-border)",
+              color: "var(--status-warn)",
+            }}
+            role="status"
+            aria-live="polite"
+          >
+            <span className="truncate">
+              Waking up Foundry cloud backend… (free-tier instances can take ~30–50s on cold start)
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadGlobal()}
+              className="text-[12px] font-medium underline shrink-0"
+            >
+              Retry now
+            </button>
+          </div>
+        )}
+
+        {error && !(isCloudBackendConfigured() && !daemonOnline && !demoMode) && (
           <div
             className="shrink-0 px-6 py-2.5 border-b flex items-center justify-between gap-3 text-[12.5px]"
             style={{

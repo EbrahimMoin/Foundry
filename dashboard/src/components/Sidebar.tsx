@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   Compass,
   Layers,
@@ -32,6 +32,7 @@ interface SidebarProps {
   theme: ResolvedTheme;
   onToggleTheme: () => void;
   onOpenSettings: () => void;
+  accountSlot?: (collapsed: boolean) => ReactNode;
 }
 
 export function Sidebar({
@@ -50,6 +51,7 @@ export function Sidebar({
   theme,
   onToggleTheme,
   onOpenSettings,
+  accountSlot,
 }: SidebarProps) {
   const [searchQuery, setSearchQuery] = useState("");
   const [showAllRuns, setShowAllRuns] = useState(false);
@@ -319,8 +321,17 @@ export function Sidebar({
         )}
       </div>
 
-      {/* Bottom Utility Links (Theme + Settings Modal) */}
+      {/* Bottom Utility Links (Account + Theme + Settings Modal) */}
       <div className={`shrink-0 pb-4 pt-2 space-y-1 ${collapsed ? "px-2" : "px-2.5"}`}>
+        {accountSlot && (
+          <div
+            className="pb-1.5 mb-1.5 border-b"
+            style={{ borderColor: "var(--border-hairline)" }}
+          >
+            {accountSlot(collapsed)}
+          </div>
+        )}
+
         <button
           type="button"
           onClick={onToggleTheme}

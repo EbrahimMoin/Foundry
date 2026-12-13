@@ -8,7 +8,9 @@ from typing import cast
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 
+from foundry.api.auth import AuthError, extract_bearer_token
 from foundry.api.state import DaemonState
+from foundry.blackboard.repository import NotFoundError
 
 ws_router = APIRouter(tags=["websocket"])
 
@@ -18,9 +20,38 @@ async def stream_run_events(
     websocket: WebSocket,
     run_id: str,
     after_seq: int = Query(default=0, ge=0),
+    token: str | None = Query(default=None),
 ) -> None:
     """Replay committed outbox events (`publish_seq > after_seq`) then stream live."""
     state = cast(DaemonState, websocket.app.state.daemon)
+
+    if state.auth_mode == "clerk":
+        raw_token = (
+            token.strip()
+            if isinstance(token, str) and token.strip()
+            else extract_bearer_token(websocket.headers.get("authorization"))
+        )
+        if not raw_token:
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+        try:
+            auth_user = await state.resolve_auth_provider().verify_token(raw_token)
+        except AuthError:
+            await websocket.close(code=4401, reason="Unauthorized")
+            return
+        try:
+            run = await state.repo.get_run(run_id)
+        except NotFoundError:
+            await websocket.close(code=4404, reason="Run not found")
+            return
+        if (
+            state.storage_mode == "db"
+            and auth_user.user_id != "local"
+            and run.owner_user_id != auth_user.user_id
+        ):
+            await websocket.close(code=4404, reason="Run not found")
+            return
+
     await websocket.accept()
 
     # Subscribe to live queue BEFORE querying DB so events published during replay are buffered

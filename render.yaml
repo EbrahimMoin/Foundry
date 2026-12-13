@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: foundry-api
+    runtime: python
+    plan: free
+    region: oregon
+    healthCheckPath: /api/health
+    buildCommand: pip install --upgrade pip && pip install uv && uv sync --frozen --no-dev
+    startCommand: uv run --no-sync uvicorn foundry.api.server:create_cloud_app --factory --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: FOUNDRY_STORAGE_MODE
+        value: "db"
+      - key: FOUNDRY_AUTH_MODE
+        value: "clerk"
+      - key: FOUNDRY_AUTO_MIGRATE
+        value: "1"
+      - key: FOUNDRY_CORS_ORIGIN_REGEX
+        value: "^https://[a-z0-9-]+\\.vercel\\.app$"
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_URL_UNPOOLED
+        sync: false
+      - key: FOUNDRY_MASTER_KEY
+        sync: false
+      - key: CLERK_ISSUER
+        sync: false
+      - key: CLERK_JWKS_URL
+        sync: false
+      - key: FOUNDRY_CORS_ORIGINS
+        sync: false

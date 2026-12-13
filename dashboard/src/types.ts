@@ -459,3 +459,15 @@ export interface PurgeTestRunsResponse {
   deleted_count: number;
   deleted_run_ids: string[];
 }
+
+export interface AuthConfigResponse {
+  auth_mode: "local" | "clerk";
+  cloud_mode: boolean;
+}
+
+export interface AuthUserRecord {
+  user_id: string;
+  email: string | null;
+  name: string | null;
+  auth_mode: "local" | "clerk";
+}

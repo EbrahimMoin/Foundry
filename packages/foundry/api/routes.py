@@ -8,12 +8,14 @@ from typing import Any, Literal, cast
 from fastapi import APIRouter, HTTPException, Query, Request
 from ulid import ULID
 
+from foundry.api.auth import AuthUser
 from foundry.api.schemas import (
     AgentSlotCreateRequest,
     AgentSlotUpdateRequest,
     ApiKeyCreateRequest,
     ApiKeyPublicRecord,
     ApiKeysStatusResponse,
+    AuthConfigResponse,
     AutonomyUpdate,
     ChatMessageCreateRequest,
     ChatRunCreatedResponse,
@@ -107,6 +109,20 @@ def _run_owner_filter(st: DaemonState, user_id: str) -> str | None:
     return None
 
 
+async def _require_run_access(
+    st: DaemonState,
+    run_id: str,
+    user_id: str,
+) -> RunRecord:
+    try:
+        run = await st.repo.get_run(run_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if st.storage_mode == "db" and user_id != "local" and run.owner_user_id != user_id:
+        raise HTTPException(status_code=404, detail=f"Run not found: {run_id}")
+    return run
+
+
 def _derive_chat_title(prompt: str, explicit_title: str | None = None) -> str:
     if explicit_title and explicit_title.strip():
         return explicit_title.strip()[:80]
@@ -144,6 +160,24 @@ def _ensure_key_provider_in_models(
 @api_router.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@api_router.get("/auth/config", response_model=AuthConfigResponse)
+async def get_auth_config(request: Request) -> AuthConfigResponse:
+    st = _state(request)
+    return AuthConfigResponse(
+        auth_mode=st.auth_mode,
+        cloud_mode=st.storage_mode == "db",
+    )
+
+
+@api_router.get("/auth/me", response_model=AuthUser)
+async def get_auth_me(request: Request) -> AuthUser:
+    st = _state(request)
+    auth_user = getattr(request.state, "auth_user", None)
+    if isinstance(auth_user, AuthUser):
+        return auth_user
+    return AuthUser(user_id=_current_user_id(request), auth_mode=st.auth_mode)
 
 
 @api_router.get("/projects", response_model=list[ProjectSummary])
@@ -378,6 +412,7 @@ async def list_chats(request: Request) -> list[ChatSessionSummary]:
 @api_router.delete("/runs/{run_id}", response_model=RunDeleteResponse)
 async def delete_run(run_id: str, request: Request) -> RunDeleteResponse:
     st = _state(request)
+    await _require_run_access(st, run_id, _current_user_id(request))
     try:
         await st.repo.delete_run(run_id)
     except NotFoundError as exc:
@@ -405,10 +440,7 @@ async def purge_test_runs(request: Request) -> PurgeTestRunsResponse:
 @api_router.get("/runs/{run_id}/messages", response_model=list[MessageRecord])
 async def list_run_messages(run_id: str, request: Request) -> list[MessageRecord]:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, run_id, _current_user_id(request))
     return await st.repo.list_messages(f"chat_{run_id}")
 
 
@@ -528,10 +560,8 @@ async def create_run_message(
     request: Request,
 ) -> MessageRecord:
     st = _state(request)
-    try:
-        run = await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    user_id = _current_user_id(request)
+    run = await _require_run_access(st, run_id, user_id)
 
     cleaned = body.body.strip()
     if not cleaned:
@@ -562,17 +592,15 @@ async def create_run_message(
         },
     )
     if body.invoke_orchestrator and body.from_id == "human":
-        await _run_orchestrator_chat_turn(st, run, thread_id, user_id=_current_user_id(request))
+        await _run_orchestrator_chat_turn(st, run, thread_id, user_id=user_id)
     await st.relay.flush_once()
     return msg
 
 
 @api_router.get("/runs/{run_id}", response_model=RunRecord)
 async def get_run(run_id: str, request: Request) -> RunRecord:
-    try:
-        return await _state(request).repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    st = _state(request)
+    return await _require_run_access(st, run_id, _current_user_id(request))
 
 
 async def _transition_run(
@@ -584,6 +612,7 @@ async def _transition_run(
     ended: bool = False,
 ) -> RunControlResponse:
     st = _state(request)
+    await _require_run_access(st, run_id, _current_user_id(request))
     try:
         updated = await st.repo.update_run_phase(run_id, phase, ended=ended)
     except NotFoundError as exc:
@@ -616,10 +645,7 @@ async def stop_run(run_id: str, request: Request) -> RunControlResponse:
 @api_router.get("/runs/{run_id}/agents", response_model=list[AgentRecord])
 async def list_agents(run_id: str, request: Request) -> list[AgentRecord]:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, run_id, _current_user_id(request))
     return await st.repo.list_agents(run_id)
 
 
@@ -630,14 +656,12 @@ async def add_run_agent(
     request: Request,
 ) -> AgentRecord:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    user_id = _current_user_id(request)
+    await _require_run_access(st, run_id, user_id)
 
     norm_profile = f"@{body.model_profile.strip().lstrip('@')}"
     store = st.resolve_user_store()
-    models_cfg = await store.load_models(_current_user_id(request))
+    models_cfg = await store.load_models(user_id)
     if norm_profile not in models_cfg.profiles:
         raise HTTPException(status_code=400, detail=f"Unknown model profile: {norm_profile}")
 
@@ -662,6 +686,7 @@ async def add_run_agent(
 @api_router.delete("/runs/{run_id}/agents/{agent_id}", response_model=AgentRecord)
 async def remove_run_agent(run_id: str, agent_id: str, request: Request) -> AgentRecord:
     st = _state(request)
+    await _require_run_access(st, run_id, _current_user_id(request))
     try:
         agent = await st.repo.get_agent(agent_id)
     except NotFoundError as exc:
@@ -686,10 +711,7 @@ async def list_tasks(
     wave: int | None = Query(default=None),
 ) -> list[TaskRecord]:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, run_id, _current_user_id(request))
     return await st.repo.list_tasks(run_id, wave=wave)
 
 
@@ -700,6 +722,7 @@ async def get_task_detail(task_id: str, request: Request) -> TaskDetailResponse:
         task = await st.repo.get_task(task_id)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, task.run_id, _current_user_id(request))
     write_set = await st.repo.get_task_write_sets(task_id)
     deps = await st.repo.get_task_dependencies(task_id)
     active_res = [
@@ -720,20 +743,14 @@ async def list_reservations(
     include_expired: bool = Query(default=False),
 ) -> list[WriteReservationRecord]:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, run_id, _current_user_id(request))
     return await st.repo.list_active_reservations(run_id, include_expired=include_expired)
 
 
 @api_router.get("/runs/{run_id}/contracts", response_model=list[ContractRecord])
 async def list_contracts(run_id: str, request: Request) -> list[ContractRecord]:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, run_id, _current_user_id(request))
     return await st.repo.list_contracts(run_id)
 
 
@@ -742,9 +759,10 @@ async def get_contract_versions(contract_id: str, request: Request) -> ContractV
     st = _state(request)
     try:
         ctr = await st.repo.get_contract_by_id(contract_id)
-        versions = await st.repo.list_contract_versions(contract_id)
     except NotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, ctr.run_id, _current_user_id(request))
+    versions = await st.repo.list_contract_versions(contract_id)
     return ContractVersionsResponse(
         contract_id=ctr.id,
         name=ctr.name,
@@ -763,10 +781,7 @@ async def list_decisions(
     status: str | None = Query(default=None),
 ) -> list[DecisionRecord]:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, run_id, _current_user_id(request))
     return await st.repo.list_decisions(run_id=run_id, status=status)
 
 
@@ -777,10 +792,7 @@ async def list_run_notes(
     feature: str | None = Query(default=None),
 ) -> list[NoteRecord]:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, run_id, _current_user_id(request))
     return await st.repo.list_notes(run_id, feature=feature)
 
 
@@ -790,10 +802,7 @@ async def _create_run_note(
     request: Request,
 ) -> NoteRecord:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, run_id, _current_user_id(request))
 
     cleaned = body.body.strip()
     if not cleaned:
@@ -847,6 +856,11 @@ async def resolve_decision(
     request: Request,
 ) -> DecisionRecord:
     st = _state(request)
+    try:
+        existing = await st.repo.get_decision(decision_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, existing.run_id, _current_user_id(request))
     choice = body.choice if body.choice is not None else body.answer
     try:
         resolved = await st.decisions.resolve(
@@ -893,10 +907,7 @@ def _bucket_calls(
 @api_router.get("/runs/{run_id}/costs", response_model=CostsSummaryResponse)
 async def get_run_costs(run_id: str, request: Request) -> CostsSummaryResponse:
     st = _state(request)
-    try:
-        run = await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    run = await _require_run_access(st, run_id, _current_user_id(request))
     calls = await st.repo.list_llm_calls(run_id)
     total_in = sum(c.input_tokens for c in calls)
     total_cached = sum(c.cached_tokens for c in calls)
@@ -918,10 +929,7 @@ async def get_run_costs(run_id: str, request: Request) -> CostsSummaryResponse:
 @api_router.get("/runs/{run_id}/metrics", response_model=MetricsSummaryResponse)
 async def get_run_metrics(run_id: str, request: Request) -> MetricsSummaryResponse:
     st = _state(request)
-    try:
-        run = await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    run = await _require_run_access(st, run_id, _current_user_id(request))
     tasks = await st.repo.list_tasks(run_id)
     reservations = await st.repo.list_active_reservations(run_id)
     contracts = await st.repo.list_contracts(run_id)
@@ -1270,18 +1278,36 @@ async def discover_settings_key_models(key_name: str, request: Request) -> KeyMo
 
 
 async def _build_openai_subscription_status(
+    st: DaemonState,
     store: UserConfigStore,
     user_id: str,
 ) -> OpenAISubscriptionStatusResponse:
     models_cfg = ensure_subscription_provider(await store.load_models(user_id))
-    installed, cli_path, cli_version = await detect_codex_cli()
     cat = get_provider_catalog_entry("openai_codex_cli")
+    model_list = list(cat.models) if cat else ["gpt-5", "gpt-5-codex", "o4-mini", "gpt-4.1"]
+    if st.storage_mode == "db":
+        return OpenAISubscriptionStatusResponse(
+            enabled=False,
+            cli_installed=False,
+            cli_path=None,
+            cli_version=None,
+            models=model_list,
+            supports_tool_calling=False,
+            policy_note=(
+                "OpenAI Subscription (`codex` CLI) runs locally in desktop/CLI mode (Track B). "
+                "Cloud Web deployments (Track A) use encrypted official API keys stored per user."
+            ),
+            setup_hint=(
+                "Add an official OpenAI API key in API Keys, or use Foundry Desktop/CLI locally."
+            ),
+        )
+    installed, cli_path, cli_version = await detect_codex_cli()
     return OpenAISubscriptionStatusResponse(
         enabled=bool(models_cfg.policies.allow_openai_subscription_cli),
         cli_installed=installed,
         cli_path=cli_path,
         cli_version=cli_version,
-        models=list(cat.models) if cat else ["gpt-5", "gpt-5-codex", "o4-mini", "gpt-4.1"],
+        models=model_list,
         supports_tool_calling=False,
         policy_note=(
             "Single-shot non-tool execution via your logged-in OpenAI Codex CLI (`codex exec`). "
@@ -1295,6 +1321,7 @@ async def _build_openai_subscription_status(
 async def get_openai_subscription_status(request: Request) -> OpenAISubscriptionStatusResponse:
     st = _state(request)
     return await _build_openai_subscription_status(
+        st,
         st.resolve_user_store(),
         _current_user_id(request),
     )
@@ -1314,7 +1341,7 @@ async def update_openai_subscription_status(
     )
     updated = cfg.model_copy(update={"policies": updated_policies})
     await store.save_models(user_id, updated)
-    return await _build_openai_subscription_status(store, user_id)
+    return await _build_openai_subscription_status(st, store, user_id)
 
 
 @api_router.post("/settings/test-connection", response_model=TestConnectionResponse)
@@ -1654,10 +1681,7 @@ async def get_preview_url(
     env: Literal["local", "staging", "production"] = Query(default="local"),
 ) -> PreviewUrlResponse:
     st = _state(request)
-    try:
-        await st.repo.get_run(run_id)
-    except NotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    await _require_run_access(st, run_id, _current_user_id(request))
 
     run_urls = st.preview_urls.get(run_id, {})
     resolved = run_urls.get(env)

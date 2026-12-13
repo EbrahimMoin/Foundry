@@ -394,3 +394,10 @@ class RunAgentCreateRequest(BaseModel):
     domain: str | None = None
     parent_agent_id: str | None = None
     model_profile: str = "@coder"
+
+
+class AuthConfigResponse(BaseModel):
+    """Public authentication & deployment mode descriptor (`GET /api/auth/config`)."""
+
+    auth_mode: Literal["local", "clerk"]
+    cloud_mode: bool

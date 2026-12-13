@@ -4,17 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from foundry.api.auth import AuthError, AuthUser, extract_bearer_token
 from foundry.api.routes import api_router
 from foundry.api.state import DaemonState
 from foundry.api.ws import ws_router
+
+_PUBLIC_API_PATHS = frozenset({"/api/health", "/api/auth/config"})
 
 
 def create_app(state: DaemonState) -> FastAPI:
@@ -22,6 +25,8 @@ def create_app(state: DaemonState) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if state.on_startup is not None:
+            await state.on_startup()
         stop_event = asyncio.Event()
         relay_task: asyncio.Task[None] | None = None
         if state.start_relay_in_lifespan:
@@ -36,6 +41,8 @@ def create_app(state: DaemonState) -> FastAPI:
             if relay_task is not None:
                 with contextlib.suppress(asyncio.CancelledError):
                     await relay_task
+            if state.on_shutdown is not None:
+                await state.on_shutdown()
 
     app = FastAPI(
         title="Foundry Daemon API",
@@ -44,14 +51,41 @@ def create_app(state: DaemonState) -> FastAPI:
     )
     app.state.daemon = state
 
+    @app.middleware("http")
+    async def auth_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        path = request.url.path
+        if request.method == "OPTIONS" or not path.startswith("/api/") or path in _PUBLIC_API_PATHS:
+            if state.auth_mode != "clerk":
+                request.state.user_id = "local"
+                request.state.auth_user = AuthUser(user_id="local", auth_mode="local")
+            return await call_next(request)
+
+        if state.auth_mode != "clerk":
+            request.state.user_id = "local"
+            request.state.auth_user = AuthUser(user_id="local", auth_mode="local")
+            return await call_next(request)
+
+        token = extract_bearer_token(request.headers.get("authorization"))
+        if not token:
+            return JSONResponse(
+                {"detail": "Missing authentication bearer token"},
+                status_code=401,
+            )
+        try:
+            user = await state.resolve_auth_provider().verify_token(token)
+        except AuthError as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+        request.state.user_id = user.user_id
+        request.state.auth_user = user
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=[
-            "http://127.0.0.1:4200",
-            "http://localhost:4200",
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
-        ],
+        allow_origins=list(state.cors_origins),
+        allow_origin_regex=state.cors_origin_regex,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],

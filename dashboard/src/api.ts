@@ -34,6 +34,8 @@ import type {
   AgentSlotConfig,
   ApiKeyPublicRecord,
   ApiKeysStatusResponse,
+  AuthConfigResponse,
+  AuthUserRecord,
   AutonomyConfig,
   AutonomyOverrides,
   BlackboardEvent,
@@ -168,21 +170,57 @@ class MockFoundryStore {
 
 const mockStore = new MockFoundryStore();
 
+const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "")
+  .trim()
+  .replace(/\/+$/, "");
+
 let daemonOnline = true;
 let manualDemoMode = false;
-const modeListeners = new Set<(state: { demoMode: boolean; daemonOnline: boolean }) => void>();
+let wakingBackend = false;
+let authTokenProvider: (() => Promise<string | null>) | null = null;
+
+export interface ConnectionSnapshot {
+  demoMode: boolean;
+  daemonOnline: boolean;
+  wakingBackend: boolean;
+}
+
+const modeListeners = new Set<(state: ConnectionSnapshot) => void>();
+
+export function isCloudBackendConfigured(): boolean {
+  return API_BASE.length > 0;
+}
+
+export function apiUrl(path: string): string {
+  const normalized = path.startsWith("/") ? path : `/${path}`;
+  return API_BASE ? `${API_BASE}${normalized}` : normalized;
+}
+
+export function setAuthTokenProvider(provider: (() => Promise<string | null>) | null): void {
+  authTokenProvider = provider;
+}
 
 function notifyMode(): void {
-  const snapshot = { demoMode: isDemoMode(), daemonOnline };
+  const snapshot: ConnectionSnapshot = {
+    demoMode: isDemoMode(),
+    daemonOnline,
+    wakingBackend,
+  };
   for (const listener of modeListeners) listener(snapshot);
 }
 
 export function isDemoMode(): boolean {
-  return manualDemoMode || !daemonOnline;
+  if (manualDemoMode) return true;
+  if (isCloudBackendConfigured()) return false;
+  return !daemonOnline;
 }
 
 export function isDaemonOnline(): boolean {
   return daemonOnline;
+}
+
+export function isBackendWaking(): boolean {
+  return wakingBackend;
 }
 
 export function setManualDemoMode(enabled: boolean): void {
@@ -191,7 +229,7 @@ export function setManualDemoMode(enabled: boolean): void {
 }
 
 export function subscribeConnectionMode(
-  listener: (state: { demoMode: boolean; daemonOnline: boolean }) => void
+  listener: (state: ConnectionSnapshot) => void
 ): () => void {
   modeListeners.add(listener);
   return () => modeListeners.delete(listener);
@@ -199,20 +237,36 @@ export function subscribeConnectionMode(
 
 export async function probeDaemonHealth(): Promise<boolean> {
   try {
-    const res = await fetch("/api/health", { cache: "no-store" });
+    const res = await fetch(apiUrl("/api/health"), { cache: "no-store" });
     const ct = res.headers.get("content-type") ?? "";
     const ok = res.ok && ct.includes("application/json");
     if (ok) {
       const payload = (await res.json()) as { status?: string };
       daemonOnline = payload.status === "ok";
+      wakingBackend = !daemonOnline && isCloudBackendConfigured();
     } else {
       daemonOnline = false;
+      wakingBackend = isCloudBackendConfigured();
     }
   } catch {
     daemonOnline = false;
+    wakingBackend = isCloudBackendConfigured();
   }
   notifyMode();
   return daemonOnline;
+}
+
+async function resolveBearerHeader(): Promise<Record<string, string>> {
+  if (!authTokenProvider) return {};
+  try {
+    const token = await authTokenProvider();
+    if (token && token.trim()) {
+      return { Authorization: `Bearer ${token.trim()}` };
+    }
+  } catch {
+    // Let unauthenticated request proceed so API returns structured 401
+  }
+  return {};
 }
 
 async function request<T>(
@@ -224,9 +278,14 @@ async function request<T>(
     return structuredClone(mockHandler());
   }
   try {
-    const res = await fetch(path, {
-      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    const authHeaders = await resolveBearerHeader();
+    const res = await fetch(apiUrl(path), {
       ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders,
+        ...(init?.headers ?? {}),
+      },
     });
     const contentType = res.headers.get("content-type") ?? "";
     if (!res.ok) {
@@ -244,12 +303,21 @@ async function request<T>(
     if (!contentType.includes("application/json")) {
       throw new Error(`Unexpected response type from daemon for ${path}`);
     }
+    if (!daemonOnline || wakingBackend) {
+      daemonOnline = true;
+      wakingBackend = false;
+      notifyMode();
+    }
     return (await res.json()) as T;
   } catch (err) {
     if (err instanceof TypeError) {
-      // Network-level failure (daemon unreachable)
+      // Network-level failure (daemon unreachable or Render Free instance cold-waking)
       daemonOnline = false;
+      wakingBackend = isCloudBackendConfigured();
       notifyMode();
+      if (isCloudBackendConfigured()) {
+        throw new Error("Waking up Foundry backend… retrying automatically.");
+      }
       return structuredClone(mockHandler());
     }
     throw err;
@@ -257,6 +325,20 @@ async function request<T>(
 }
 
 export const api = {
+  getAuthConfig: () =>
+    request<AuthConfigResponse>("/api/auth/config", undefined, () => ({
+      auth_mode: "local",
+      cloud_mode: false,
+    })),
+
+  getAuthMe: () =>
+    request<AuthUserRecord>("/api/auth/me", undefined, () => ({
+      user_id: "local",
+      email: null,
+      name: "Local Developer",
+      auth_mode: "local",
+    })),
+
   listProjects: () =>
     request<ProjectSummary[]>("/api/projects", undefined, () => mockStore.projects),
 
@@ -1196,14 +1278,31 @@ export class RunEventStream {
     });
   }
 
-  private connect() {
+  private async connect() {
     if (this.closed) return;
     if (isDemoMode()) {
       this.startMockStream();
       return;
     }
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const url = `${proto}://${window.location.host}/ws/runs/${this.runId}?after_seq=${this.lastSeq}`;
+    let wsOrigin: string;
+    if (API_BASE) {
+      wsOrigin = API_BASE.replace(/^http/i, "ws");
+    } else {
+      const proto = window.location.protocol === "https:" ? "wss" : "ws";
+      wsOrigin = `${proto}://${window.location.host}`;
+    }
+    let url = `${wsOrigin}/ws/runs/${this.runId}?after_seq=${this.lastSeq}`;
+    if (authTokenProvider) {
+      try {
+        const token = await authTokenProvider();
+        if (token && token.trim()) {
+          url += `&token=${encodeURIComponent(token.trim())}`;
+        }
+      } catch {
+        // Ignore; server rejects with 4401 if auth required
+      }
+    }
+    if (this.closed) return;
     try {
       const ws = new WebSocket(url);
       this.ws = ws;

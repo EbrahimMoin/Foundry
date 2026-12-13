@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from foundry.api.auth import AuthProvider, LocalAuthProvider
 from foundry.api.user_store import LocalFileUserStore, UserConfigStore
 from foundry.blackboard.events import EventDispatcher, EventRelay
 from foundry.blackboard.repository import BlackboardRepository
@@ -31,6 +33,19 @@ class DaemonState:
     vault_passphrase: str | None = None
     storage_mode: Literal["local", "db"] = "local"
     user_store: UserConfigStore | None = None
+    auth_mode: Literal["local", "clerk"] = "local"
+    auth_provider: AuthProvider | None = None
+    cors_origins: list[str] = field(
+        default_factory=lambda: [
+            "http://127.0.0.1:4200",
+            "http://localhost:4200",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+        ]
+    )
+    cors_origin_regex: str | None = None
+    on_startup: Callable[[], Awaitable[None]] | None = None
+    on_shutdown: Callable[[], Awaitable[None]] | None = None
 
     def _set_vault_passphrase(self, value: str | None) -> None:
         self.vault_passphrase = value
@@ -45,3 +60,9 @@ class DaemonState:
             get_passphrase=lambda: self.vault_passphrase,
             set_passphrase=self._set_vault_passphrase,
         )
+
+    def resolve_auth_provider(self) -> AuthProvider:
+        """Return active AuthProvider (defaults to LocalAuthProvider)."""
+        if self.auth_provider is not None:
+            return self.auth_provider
+        return LocalAuthProvider()
