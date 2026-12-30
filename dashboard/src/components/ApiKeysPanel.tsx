@@ -13,6 +13,8 @@ import {
 } from "lucide-react";
 import { isCloudBackendConfigured } from "../api";
 import type {
+  ACPProbeResponse,
+  ACPServersResponse,
   ApiKeysStatusResponse,
   KeyModelsResponse,
   OpenAISubscriptionStatus,
@@ -24,6 +26,7 @@ interface ApiKeysPanelProps {
   apiKeys: ApiKeysStatusResponse | null;
   catalog: ProviderCatalogEntry[];
   openAiSub: OpenAISubscriptionStatus | null;
+  acpServers?: ACPServersResponse | null;
   onUnlockVault: (passphrase: string) => Promise<void>;
   onSaveApiKey: (payload: {
     name: string;
@@ -34,6 +37,7 @@ interface ApiKeysPanelProps {
   onDeleteApiKey: (name: string) => Promise<void>;
   onFetchKeyModels: (name: string) => Promise<KeyModelsResponse>;
   onToggleOpenAiSub: (enabled: boolean) => Promise<void>;
+  onProbeAcpServer?: (agentId: string) => Promise<ACPProbeResponse>;
   onTestConnection: (payload: {
     auth_source: "api_key" | "openai_subscription";
     api_key_var?: string | null;
@@ -46,11 +50,13 @@ export function ApiKeysPanel({
   apiKeys,
   catalog,
   openAiSub,
+  acpServers = null,
   onUnlockVault,
   onSaveApiKey,
   onDeleteApiKey,
   onFetchKeyModels,
   onToggleOpenAiSub,
+  onProbeAcpServer,
   onTestConnection,
   onOpenModels,
 }: ApiKeysPanelProps) {
@@ -63,6 +69,7 @@ export function ApiKeysPanel({
 
   const [testingTarget, setTestingTarget] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, TestConnectionResponse>>({});
+  const [acpProbeResults, setAcpProbeResults] = useState<Record<string, ACPProbeResponse>>({});
   const [modelSyncNote, setModelSyncNote] = useState<Record<string, string>>({});
   const [subTestModel, setSubTestModel] = useState<string>(
     openAiSub?.models[0] ?? "gpt-5"
@@ -71,6 +78,19 @@ export function ApiKeysPanel({
   const keyProviders = catalog.filter((p) => p.id !== "openai_codex_cli");
   const showOpenAiSubscription =
     !isCloudBackendConfigured() && openAiSub?.available_in_current_mode !== false;
+  const showLocalAcp =
+    !isCloudBackendConfigured() && acpServers?.available_in_current_mode !== false;
+
+  const handleProbeAcp = async (agentId: string) => {
+    if (!onProbeAcpServer) return;
+    setTestingTarget(`acp:${agentId}`);
+    try {
+      const res = await onProbeAcpServer(agentId);
+      setAcpProbeResults((prev) => ({ ...prev, [agentId]: res }));
+    } finally {
+      setTestingTarget(null);
+    }
+  };
   const normalizedKeyPreview =
     keyName.trim().replace(/[\s-]+/g, "_").toUpperCase() || "API_KEY_1";
 
@@ -605,6 +625,120 @@ export function ApiKeysPanel({
             </div>
           </div>
         )}
+        </section>
+      )}
+
+      {/* Official Local ACP Agent Runtimes (A7-2, single-user local mode only) */}
+      {showLocalAcp && acpServers && acpServers.servers.length > 0 && (
+        <section
+          aria-label="Local ACP Agent Runtimes"
+          className="rounded-xl border p-3.5 space-y-3"
+          style={{
+            backgroundColor: "var(--bg-surface)",
+            borderColor: "var(--border-hairline)",
+          }}
+        >
+          <div>
+            <div className="flex items-center gap-1.5">
+              <Terminal className="w-3.5 h-3.5" style={{ color: "var(--accent)" }} />
+              <h3 className="text-[12.5px] font-semibold text-[var(--ink-primary)]">
+                Local ACP Agent Runtimes
+              </h3>
+            </div>
+            <p className="text-[11px] text-[var(--ink-muted)] mt-0.5 leading-snug">
+              Bind official unmodified CLIs (such as <code className="font-mono">agy acp</code>) to
+              Layer 3 Implementer or G3 Test Writer slots. Foundry enforces write reservations and
+              never reads OAuth tokens.
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            {acpServers.servers.map((srv) => {
+              const probe = acpProbeResults[srv.id];
+              const isProbing = testingTarget === `acp:${srv.id}`;
+              return (
+                <div
+                  key={srv.id}
+                  className="rounded-lg border p-2.5 space-y-1.5"
+                  style={{
+                    backgroundColor: "var(--bg-canvas)",
+                    borderColor: "var(--border-hairline)",
+                  }}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[12px] font-medium text-[var(--ink-primary)]">
+                          {srv.label}
+                        </span>
+                        <span className="font-mono text-[10px] text-[var(--ink-muted)]">
+                          {srv.family}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[10.5px] text-[var(--ink-muted)] truncate">
+                        {srv.command.join(" ")}
+                      </div>
+                    </div>
+
+                    <span
+                      className="px-2 py-0.5 rounded-full font-mono text-[10px] shrink-0"
+                      style={
+                        srv.installed
+                          ? {
+                              backgroundColor: "var(--status-nominal-bg)",
+                              color: "var(--status-nominal)",
+                            }
+                          : {
+                              backgroundColor: "var(--bg-active)",
+                              color: "var(--ink-muted)",
+                            }
+                      }
+                    >
+                      {srv.installed ? "installed" : "not found"}
+                    </span>
+                  </div>
+
+                  {!srv.installed && (
+                    <div className="text-[10.5px] text-[var(--ink-muted)]">
+                      {srv.install_hint}
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    {onProbeAcpServer && (
+                      <button
+                        type="button"
+                        disabled={isProbing}
+                        onClick={() => void handleProbeAcp(srv.id)}
+                        className="h-6 px-2 rounded-md border inline-flex items-center gap-1 text-[10.5px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50"
+                        style={{
+                          borderColor: "var(--border-hairline)",
+                          color: "var(--ink-primary)",
+                        }}
+                      >
+                        <Play className="w-2.5 h-2.5" style={{ color: "var(--accent)" }} />
+                        {isProbing ? "Probing…" : "Test Handshake"}
+                      </button>
+                    )}
+                    {probe && (
+                      <span
+                        className="text-[10.5px]"
+                        style={{
+                          color: probe.ok ? "var(--status-nominal)" : "var(--status-danger)",
+                        }}
+                      >
+                        {probe.ok
+                          ? `Handshake OK (v${probe.protocol_version ?? 1}${
+                              probe.server_name ? ` · ${probe.server_name}` : ""
+                            })`
+                          : probe.error ?? "Handshake failed"}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </section>
       )}
     </div>

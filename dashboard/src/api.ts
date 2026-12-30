@@ -1,5 +1,6 @@
 import {
   DEFAULT_PROVIDER_CATALOG,
+  INITIAL_MOCK_ACP_SERVERS,
   INITIAL_MOCK_AGENTS,
   INITIAL_MOCK_AUTONOMY,
   INITIAL_MOCK_CHATS,
@@ -28,6 +29,8 @@ import {
   PRIMARY_RUN_ID,
 } from "./mockData";
 import type {
+  ACPProbeResponse,
+  ACPServersResponse,
   AgentAuthSource,
   AgentLayer,
   AgentRecord,
@@ -64,6 +67,8 @@ import type {
   ProviderCatalogEntry,
   ProviderCatalogResponse,
   PurgeTestRunsResponse,
+  RepoInspectResponse,
+  RepoMode,
   RunRecord,
   RuntimeSettingsResponse,
   TaskDetailResponse,
@@ -103,6 +108,7 @@ class MockFoundryStore {
   previews = structuredClone(INITIAL_MOCK_PREVIEWS);
   catalog: ProviderCatalogEntry[] = structuredClone(DEFAULT_PROVIDER_CATALOG);
   openAiSub: OpenAISubscriptionStatus = structuredClone(INITIAL_MOCK_OPENAI_SUBSCRIPTION);
+  acpServers: ACPServersResponse = structuredClone(INITIAL_MOCK_ACP_SERVERS);
   workspaceFiles: Record<string, Record<string, string>> = structuredClone(
     INITIAL_MOCK_WORKSPACE_FILES
   );
@@ -375,6 +381,8 @@ export const api = {
     budget_usd?: number;
     auto_start?: boolean;
     execution_mode?: ExecutionMode;
+    repo_mode?: RepoMode;
+    repo_path?: string | null;
   }) =>
     request<ChatRunCreatedResponse>(
       "/api/runs",
@@ -1049,6 +1057,45 @@ export const api = {
       () => mockStore.openAiSub
     ),
 
+  getAcpServers: () =>
+    request<ACPServersResponse>(
+      "/api/settings/acp",
+      undefined,
+      () => mockStore.acpServers
+    ),
+
+  probeAcpServer: (agentId: string) =>
+    request<ACPProbeResponse>(
+      `/api/settings/acp/${encodeURIComponent(agentId)}/probe`,
+      { method: "POST" },
+      () => ({
+        agent_id: agentId,
+        ok: false,
+        server_name: null,
+        server_version: null,
+        protocol_version: null,
+        error: "Demo preview mode — start local Foundry daemon to probe installed ACP binaries.",
+      })
+    ),
+
+  inspectLocalRepo: (repoPath: string) =>
+    request<RepoInspectResponse>(
+      `/api/repos/inspect?path=${encodeURIComponent(repoPath)}`,
+      undefined,
+      () => ({
+        path: repoPath,
+        name: repoPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "demo-repo",
+        is_git_repo: true,
+        current_branch: "main",
+        head_sha: "abc1234567890",
+        is_dirty: false,
+        detected_stacks: ["python", "fastapi", "node", "react"],
+        openapi_paths: ["contracts/openapi.yaml"],
+        file_count: 42,
+        warnings: ["Demo preview mode — connect local Foundry daemon to inspect real disk paths."],
+      })
+    ),
+
   setOpenAISubscriptionEnabled: (enabled: boolean) =>
     request<OpenAISubscriptionStatus>(
       "/api/settings/subscriptions/openai",
@@ -1117,6 +1164,7 @@ export const api = {
     model_profile: string;
     auth_source?: AgentAuthSource;
     api_key_var?: string | null;
+    acp_agent_id?: string | null;
     model_name?: string | null;
     enabled?: boolean;
   }) =>
@@ -1131,7 +1179,12 @@ export const api = {
       },
       () => {
         const authSource: AgentAuthSource =
-          payload.auth_source ?? (payload.api_key_var ? "api_key" : "profile_default");
+          payload.auth_source ??
+          (payload.acp_agent_id
+            ? "acp_agent"
+            : payload.api_key_var
+              ? "api_key"
+              : "profile_default");
         const slot: AgentSlotConfig = {
           id: `l${payload.layer}_${Date.now()}`,
           name: payload.name.trim(),
@@ -1142,6 +1195,7 @@ export const api = {
           model_profile: normalizeProfileKey(payload.model_profile),
           auth_source: authSource,
           api_key_var: authSource === "api_key" ? payload.api_key_var ?? null : null,
+          acp_agent_id: authSource === "acp_agent" ? payload.acp_agent_id ?? null : null,
           model_name: payload.model_name ?? null,
           enabled: payload.enabled ?? true,
         };
@@ -1161,9 +1215,11 @@ export const api = {
       model_profile?: string;
       auth_source?: AgentAuthSource;
       api_key_var?: string | null;
+      acp_agent_id?: string | null;
       model_name?: string | null;
       enabled?: boolean;
       clear_api_key?: boolean;
+      clear_acp_agent?: boolean;
       clear_model_name?: boolean;
       clear_parent?: boolean;
       clear_domain?: boolean;
@@ -1178,11 +1234,15 @@ export const api = {
             if (slot.id !== agentId) return slot;
             const nextAuth: AgentAuthSource =
               payload.auth_source ??
-              (payload.clear_api_key
+              (payload.clear_acp_agent && slot.auth_source === "acp_agent"
                 ? "profile_default"
-                : payload.api_key_var
-                  ? "api_key"
-                  : slot.auth_source);
+                : payload.acp_agent_id
+                  ? "acp_agent"
+                  : payload.clear_api_key
+                    ? "profile_default"
+                    : payload.api_key_var
+                      ? "api_key"
+                      : slot.auth_source);
             const nextKeyVar =
               nextAuth === "api_key"
                 ? payload.clear_api_key
@@ -1190,6 +1250,14 @@ export const api = {
                   : payload.api_key_var !== undefined
                     ? payload.api_key_var
                     : slot.api_key_var
+                : null;
+            const nextAcpId =
+              nextAuth === "acp_agent"
+                ? payload.clear_acp_agent
+                  ? null
+                  : payload.acp_agent_id !== undefined
+                    ? payload.acp_agent_id
+                    : slot.acp_agent_id ?? null
                 : null;
             return {
               ...slot,
@@ -1211,6 +1279,7 @@ export const api = {
                 : {}),
               auth_source: nextAuth,
               api_key_var: nextKeyVar,
+              acp_agent_id: nextAcpId,
               ...(payload.clear_model_name
                 ? { model_name: null }
                 : payload.model_name !== undefined

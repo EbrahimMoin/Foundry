@@ -6,6 +6,7 @@ import { ContractsPanel } from "./ContractsPanel";
 import { PreviewPanel } from "./PreviewPanel";
 import { TasksPanel } from "./TasksPanel";
 import type {
+  ACPServersResponse,
   AgentAuthSource,
   AgentLayer,
   AgentRecord,
@@ -37,6 +38,8 @@ interface WorkspaceHubProps {
   apiKeys: ApiKeysStatusResponse | null;
   catalog: ProviderCatalogEntry[];
   openAiSub: OpenAISubscriptionStatus | null;
+  acpServers?: ACPServersResponse | null;
+  cloudMode?: boolean;
   keyModelsMap: Record<string, string[]>;
   onCreateAgentSlot: (payload: {
     name: string;
@@ -47,6 +50,7 @@ interface WorkspaceHubProps {
     model_profile: string;
     auth_source?: AgentAuthSource;
     api_key_var?: string | null;
+    acp_agent_id?: string | null;
     model_name?: string | null;
     enabled?: boolean;
   }) => Promise<void>;
@@ -56,8 +60,10 @@ interface WorkspaceHubProps {
       model_profile?: string;
       auth_source?: AgentAuthSource;
       api_key_var?: string | null;
+      acp_agent_id?: string | null;
       model_name?: string | null;
       clear_api_key?: boolean;
+      clear_acp_agent?: boolean;
       clear_model_name?: boolean;
       enabled?: boolean;
     }
@@ -92,6 +98,8 @@ export function WorkspaceHub({
   apiKeys,
   catalog,
   openAiSub,
+  acpServers = null,
+  cloudMode = false,
   keyModelsMap,
   onCreateAgentSlot,
   onUpdateAgentSlot,
@@ -379,6 +387,8 @@ export function WorkspaceHub({
                 apiKeys={apiKeys}
                 catalog={catalog}
                 openAiSub={openAiSub}
+                acpServers={acpServers}
+                cloudMode={cloudMode}
                 keyModelsMap={keyModelsMap}
                 activeRunId={runId}
                 runAgents={agents}

@@ -262,6 +262,7 @@ def test_cli_serve_auto_manages_infra_on_start_and_exit(
         app,
         [
             "serve",
+            "--docker-postgres",
             "--config-dir",
             str(cfg_dir),
             "--project-dir",
@@ -284,6 +285,7 @@ def test_cli_serve_auto_manages_infra_on_start_and_exit(
         app,
         [
             "serve",
+            "--docker-postgres",
             "--config-dir",
             str(cfg_dir),
             "--project-dir",
@@ -293,6 +295,64 @@ def test_cli_serve_auto_manages_infra_on_start_and_exit(
         ],
     )
     assert calls == [["up", "-d", "--wait"], ["down"]]
+
+
+def test_cli_serve_defaults_to_zero_docker_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uvicorn
+
+    calls: list[list[str]] = []
+
+    def _fake_compose(args: list[str], compose_path: Path) -> subprocess.CompletedProcess[str]:
+        calls.append(args)
+        return subprocess.CompletedProcess(
+            args=["docker", "compose", "-f", str(compose_path), *args],
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+
+    captured_backend: dict[str, Any] = {}
+
+    def _fake_uvicorn_run(fastapi_app: Any, *_args: Any, **_kwargs: Any) -> None:
+        st = fastapi_app.state.daemon
+        captured_backend["blackboard_backend"] = st.blackboard_backend
+        captured_backend["repo_type"] = type(st.repo).__name__
+        captured_backend["db_path"] = getattr(st.repo, "db_path", None)
+        captured_backend["default_repo_path"] = st.default_repo_path
+
+    monkeypatch.delenv("FOUNDRY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("POSTGRES_URL", raising=False)
+    monkeypatch.setattr("foundry.cli.main._run_compose", _fake_compose)
+    monkeypatch.setattr(uvicorn, "run", _fake_uvicorn_run)
+
+    cfg_dir = tmp_path / "cfg_sqlite"
+    proj_dir = tmp_path / "proj_sqlite"
+    sqlite_db = tmp_path / "local" / "foundry.db"
+    res = runner.invoke(
+        app,
+        [
+            "serve",
+            "--config-dir",
+            str(cfg_dir),
+            "--project-dir",
+            str(proj_dir),
+            "--db-path",
+            str(sqlite_db),
+            "--repo",
+            str(proj_dir),
+        ],
+    )
+    assert res.exit_code == 0, res.stdout
+    assert calls == []
+    assert captured_backend["blackboard_backend"] == "sqlite"
+    assert captured_backend["repo_type"] == "SQLiteBlackboardRepository"
+    assert captured_backend["db_path"] == sqlite_db
+    assert captured_backend["default_repo_path"] == proj_dir.resolve()
+    assert "blackboard=sqlite" in res.stdout
 
 
 def test_cli_serve_skips_infra_with_no_manage_infra_or_state_file(

@@ -117,6 +117,8 @@ export function ExecutionStream({
   const latestG3 = [...events].reverse().find((e) => e.type === "gate.g3_completed");
   const latestG4 = [...events].reverse().find((e) => e.type === "gate.g4_completed");
   const latestG5 = [...events].reverse().find((e) => e.type === "gate.g5_completed");
+  const latestAcp = [...events].reverse().find((e) => e.type === "acp.update");
+  const acpDeniedCount = events.filter((e) => e.type === "acp.permission_denied").length;
   const hasSnapshot = events.some((e) => e.type === "workspace.snapshot_saved");
   const projectLabel = run.project_id ?? project?.name ?? "workspace";
   const phaseNorm = run.phase.toLowerCase();
@@ -284,8 +286,39 @@ export function ExecutionStream({
                 );
               })}
             </div>
-            {(latestG3 || latestG4 || latestG5) && (
+            {(latestG3 || latestG4 || latestG5 || latestAcp || acpDeniedCount > 0) && (
               <div className="flex flex-wrap items-center gap-2 pt-1 text-[10.5px] font-mono">
+                {latestAcp && (
+                  <span
+                    className="px-2 py-0.5 rounded-full border max-w-[260px] truncate"
+                    style={{
+                      backgroundColor: "var(--accent-soft)",
+                      borderColor: "var(--border-hairline)",
+                      color: "var(--accent)",
+                    }}
+                    title={String(latestAcp.payload.text ?? latestAcp.payload.tool_name ?? "")}
+                  >
+                    ACP {String(latestAcp.payload.agent_id ?? "agent")}:{" "}
+                    {String(
+                      latestAcp.payload.tool_name ||
+                        latestAcp.payload.text ||
+                        latestAcp.payload.kind ||
+                        "running"
+                    )}
+                  </span>
+                )}
+                {acpDeniedCount > 0 && (
+                  <span
+                    className="px-2 py-0.5 rounded-full border"
+                    style={{
+                      backgroundColor: "var(--status-warn-bg)",
+                      borderColor: "var(--status-warn-border)",
+                      color: "var(--status-warn)",
+                    }}
+                  >
+                    {acpDeniedCount} guard {acpDeniedCount === 1 ? "block" : "blocks"}
+                  </span>
+                )}
                 {latestG3 && (
                   <span
                     className="px-2 py-0.5 rounded-full border"

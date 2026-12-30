@@ -7,6 +7,8 @@ import { DecisionsPanel } from "./DecisionsPanel";
 import { ModelSwitcherPanel } from "./ModelSwitcherPanel";
 import type { InspectorSection } from "./CommandDock";
 import type {
+  ACPProbeResponse,
+  ACPServersResponse,
   AgentAuthSource,
   AgentLayer,
   AgentRecord,
@@ -41,6 +43,8 @@ interface InspectorDrawerProps {
   apiKeys: ApiKeysStatusResponse | null;
   catalog: ProviderCatalogEntry[];
   openAiSub: OpenAISubscriptionStatus | null;
+  acpServers?: ACPServersResponse | null;
+  cloudMode?: boolean;
   keyModelsMap: Record<string, string[]>;
   onCreateAgentSlot: (payload: {
     name: string;
@@ -51,6 +55,7 @@ interface InspectorDrawerProps {
     model_profile: string;
     auth_source?: AgentAuthSource;
     api_key_var?: string | null;
+    acp_agent_id?: string | null;
     model_name?: string | null;
     enabled?: boolean;
   }) => Promise<void>;
@@ -60,8 +65,10 @@ interface InspectorDrawerProps {
       model_profile?: string;
       auth_source?: AgentAuthSource;
       api_key_var?: string | null;
+      acp_agent_id?: string | null;
       model_name?: string | null;
       clear_api_key?: boolean;
+      clear_acp_agent?: boolean;
       clear_model_name?: boolean;
       enabled?: boolean;
     }
@@ -87,6 +94,7 @@ interface InspectorDrawerProps {
   onDeleteApiKey: (name: string) => Promise<void>;
   onFetchKeyModels: (name: string) => Promise<KeyModelsResponse>;
   onToggleOpenAiSub: (enabled: boolean) => Promise<void>;
+  onProbeAcpServer?: (agentId: string) => Promise<ACPProbeResponse>;
   onTestConnection: (payload: {
     auth_source: "api_key" | "openai_subscription";
     api_key_var?: string | null;
@@ -142,6 +150,8 @@ export function InspectorDrawer({
   apiKeys,
   catalog,
   openAiSub,
+  acpServers = null,
+  cloudMode = false,
   keyModelsMap,
   onCreateAgentSlot,
   onUpdateAgentSlot,
@@ -153,6 +163,7 @@ export function InspectorDrawer({
   onDeleteApiKey,
   onFetchKeyModels,
   onToggleOpenAiSub,
+  onProbeAcpServer,
   onTestConnection,
   decisions,
   onResolveDecision,
@@ -264,6 +275,8 @@ export function InspectorDrawer({
             apiKeys={apiKeys}
             catalog={catalog}
             openAiSub={openAiSub}
+            acpServers={acpServers}
+            cloudMode={cloudMode}
             keyModelsMap={keyModelsMap}
             activeRunId={activeRunId}
             runAgents={runAgents}
@@ -281,11 +294,13 @@ export function InspectorDrawer({
             apiKeys={apiKeys}
             catalog={catalog}
             openAiSub={openAiSub}
+            acpServers={acpServers}
             onUnlockVault={onUnlockVault}
             onSaveApiKey={onSaveApiKey}
             onDeleteApiKey={onDeleteApiKey}
             onFetchKeyModels={onFetchKeyModels}
             onToggleOpenAiSub={onToggleOpenAiSub}
+            onProbeAcpServer={onProbeAcpServer}
             onTestConnection={onTestConnection}
             onOpenModels={() => onChangeSection("models")}
           />

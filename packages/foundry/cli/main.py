@@ -28,6 +28,7 @@ from foundry.blackboard import (
     EventRelay,
     JsonFileBlackboardRepository,
     PostgresBlackboardRepository,
+    SQLiteBlackboardRepository,
     is_local_docker_dsn,
     resolve_dsn,
     resolve_unpooled_dsn,
@@ -1152,6 +1153,10 @@ def run_resume(
     _render_run_summary(summary)
 
 
+def _default_sqlite_db_path() -> Path:
+    return Path.home() / ".foundry" / "foundry.db"
+
+
 @app.command()
 def serve(
     host: Annotated[str | None, typer.Option(help="Bind host (defaults to foundry.yaml)")] = None,
@@ -1159,8 +1164,29 @@ def serve(
     dsn: Annotated[str | None, typer.Option(help="Postgres DSN for Blackboard")] = None,
     state_file: Annotated[
         Path | None,
-        typer.Option(help="Offline JSON Blackboard state file (skips Postgres)"),
+        typer.Option(help="Offline JSON Blackboard state file (skips Postgres/SQLite)"),
     ] = None,
+    db_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--db-path",
+            help="Embedded SQLite Blackboard DB path (defaults to ~/.foundry/foundry.db)",
+        ),
+    ] = None,
+    repo: Annotated[
+        Path | None,
+        typer.Option(
+            "--repo",
+            help="Local git repository path to pre-select for Existing Repo mode",
+        ),
+    ] = None,
+    docker_postgres: Annotated[
+        bool,
+        typer.Option(
+            "--docker-postgres",
+            help="Use optional legacy local Docker Compose Postgres instead of embedded SQLite",
+        ),
+    ] = False,
     config_dir: Annotated[Path, typer.Option()] = CONFIG_DIR_DEFAULT,
     project_dir: Annotated[Path | None, typer.Option()] = None,
     dashboard_dir: Annotated[
@@ -1175,7 +1201,7 @@ def serve(
         bool,
         typer.Option(
             "--manage-infra/--no-manage-infra",
-            help="Auto-start Postgres/egress-proxy before serving and stop on exit",
+            help="Auto-start Postgres/egress-proxy with --docker-postgres and stop on exit",
         ),
     ] = True,
     infra_dir: Annotated[Path | None, typer.Option(help="Path to infra directory")] = None,
@@ -1190,9 +1216,31 @@ def serve(
     import uvicorn
 
     resolved_project = project_dir or Path.cwd()
-    resolved_dsn = resolve_dsn(dsn) if state_file is None else None
-    is_local_docker = resolved_dsn is not None and is_local_docker_dsn(resolved_dsn)
-    should_manage_infra = manage_infra and state_file is None and dsn is None and is_local_docker
+    has_env_pg = any(
+        bool(os.environ.get(k, "").strip())
+        for k in ("FOUNDRY_DATABASE_URL", "DATABASE_URL", "POSTGRES_URL")
+    )
+    blackboard_backend: Literal["sqlite", "postgres", "json", "memory"]
+    resolved_dsn: str | None = None
+    is_local_docker = False
+
+    if state_file is not None:
+        blackboard_backend = "json"
+    elif dsn is not None or has_env_pg or docker_postgres:
+        blackboard_backend = "postgres"
+        resolved_dsn = resolve_dsn(dsn)
+        is_local_docker = is_local_docker_dsn(resolved_dsn)
+    else:
+        blackboard_backend = "sqlite"
+
+    should_manage_infra = (
+        manage_infra
+        and blackboard_backend == "postgres"
+        and docker_postgres
+        and dsn is None
+        and not has_env_pg
+        and is_local_docker
+    )
 
     env_storage = os.environ.get("FOUNDRY_STORAGE_MODE", "").strip().lower()
     if storage_mode == "db" or (storage_mode == "auto" and env_storage == "db"):
@@ -1201,7 +1249,7 @@ def serve(
         effective_storage = "local"
     elif (
         storage_mode == "auto"
-        and state_file is None
+        and blackboard_backend == "postgres"
         and not is_local_docker
         and bool(os.environ.get("FOUNDRY_MASTER_KEY"))
     ):
@@ -1233,15 +1281,25 @@ def serve(
         console.print("[green]Foundry infrastructure is ready.[/green]")
 
     try:
-        repo, _db = _open_blackboard(dsn, state_file)
-        dispatcher = EventDispatcher(repo)
-        relay = EventRelay(repo, dispatcher)
-        decisions = DecisionService(repo)
-        listen_dsn = resolve_unpooled_dsn(dsn) if state_file is None else None
+        sqlite_repo: SQLiteBlackboardRepository | None = None
+        listen_dsn: str | None = None
+        if blackboard_backend == "sqlite":
+            sqlite_path = db_path or _default_sqlite_db_path()
+            sqlite_repo = SQLiteBlackboardRepository(sqlite_path)
+            bb_repo: BlackboardRepository = sqlite_repo
+        elif blackboard_backend == "json":
+            bb_repo, _db = _open_blackboard(None, state_file)
+        else:
+            bb_repo, _db = _open_blackboard(dsn, None)
+            listen_dsn = resolve_unpooled_dsn(dsn)
+
+        dispatcher = EventDispatcher(bb_repo)
+        relay = EventRelay(bb_repo, dispatcher)
+        decisions = DecisionService(bb_repo)
         user_store: DatabaseUserStore | None = None
         if effective_storage == "db":
             user_store = DatabaseUserStore(
-                repo=repo,
+                repo=bb_repo,
                 cipher=ServerSecretCipher(),
                 default_project_name=resolved_project.name,
             )
@@ -1257,7 +1315,7 @@ def serve(
                 modal_cfg=modal_cfg,
             )
         daemon_state = DaemonState(
-            repo=repo,
+            repo=bb_repo,
             dispatcher=dispatcher,
             relay=relay,
             decisions=decisions,
@@ -1273,12 +1331,16 @@ def serve(
             sandbox_provider=active_sandbox_provider,
             modal_app_name=modal_cfg.app_name if sandbox_backend == "modal" else None,
             checkpoint_dsn=listen_dsn,
+            default_repo_path=repo.resolve() if repo is not None else None,
+            blackboard_backend=blackboard_backend,
+            on_startup=sqlite_repo.initialize if sqlite_repo is not None else None,
+            on_shutdown=sqlite_repo.aclose if sqlite_repo is not None else None,
         )
         daemon_state.orchestrator = RunOrchestrationService(daemon_state)
         fastapi_app = create_app(daemon_state)
         console.print(
             f"[green]Foundry Daemon listening at[/green] http://{bind_host}:{bind_port} "
-            f"[dim](storage={effective_storage})[/dim]"
+            f"[dim](blackboard={blackboard_backend}, storage={effective_storage})[/dim]"
         )
         uvicorn.run(fastapi_app, host=bind_host, port=bind_port)
     finally:

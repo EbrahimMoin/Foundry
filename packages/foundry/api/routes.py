@@ -11,6 +11,7 @@ from typing import Annotated, Any, Literal, cast
 from fastapi import APIRouter, HTTPException, Query, Request, Response
 from ulid import ULID
 
+from foundry.acp import get_acp_server, list_acp_servers, probe_acp_server
 from foundry.api.auth import AuthUser
 from foundry.api.github_export import (
     GitHubExportError,
@@ -18,6 +19,8 @@ from foundry.api.github_export import (
     push_workspace_to_github,
 )
 from foundry.api.schemas import (
+    ACPProbeResponse,
+    ACPServersResponse,
     AgentSlotCreateRequest,
     AgentSlotUpdateRequest,
     ApiKeyCreateRequest,
@@ -50,6 +53,7 @@ from foundry.api.schemas import (
     ProjectSummary,
     ProviderCatalogResponse,
     PurgeTestRunsResponse,
+    RepoInspectResponse,
     RunAgentCreateRequest,
     RunControlResponse,
     RunDeleteResponse,
@@ -130,6 +134,7 @@ from foundry.sandbox import (
     sync_worktree_to_workspace,
 )
 from foundry.sandbox.factory import sandbox_db_env
+from foundry.sandbox.repo_inspector import inspect_local_repo
 from foundry.security.hardened_git import GitError, HardenedGit
 from foundry.security.vault import VaultError
 from foundry.security.workspace_guard import WorkspaceViolationError, normalize_repo_path
@@ -317,7 +322,38 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
         proj_cfg = proj_cfg.model_copy(update={"autonomy": new_autonomy})
         await store.save_project(user_id, proj_cfg)
 
-    project_slug = (body.project_id or proj_cfg.name).strip() or proj_cfg.name
+    inspected_repo: RepoInspectResponse | None = None
+    repo_mode: Literal["greenfield", "existing_repo"] = body.repo_mode
+    resolved_repo_path: str | None = None
+    if repo_mode == "existing_repo" or body.repo_path:
+        if st.storage_mode == "db":
+            raise HTTPException(
+                status_code=400,
+                detail="Existing local repository mode is only available in local Foundry mode.",
+            )
+        if not body.repo_path or not body.repo_path.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="repo_path is required when repo_mode is 'existing_repo'.",
+            )
+        try:
+            insp = await inspect_local_repo(Path(body.repo_path.strip()))
+        except (ValueError, WorkspaceViolationError, GitError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not insp.is_git_repo or insp.head_sha is None:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Existing repository must be a git repository with at least one commit "
+                    "before starting a Foundry run."
+                ),
+            )
+        inspected_repo = RepoInspectResponse(**insp.model_dump())
+        repo_mode = "existing_repo"
+        resolved_repo_path = insp.path
+
+    default_slug = inspected_repo.name if inspected_repo is not None else proj_cfg.name
+    project_slug = (body.project_id or default_slug).strip() or default_slug
     budget_usd = body.budget_usd if body.budget_usd is not None else proj_cfg.budgets.per_run_usd
     title = _derive_chat_title(cleaned_prompt, body.title)
 
@@ -375,11 +411,17 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
             "send follow-up instructions below."
         )
     )
+    branch_note = (
+        f" Cloned from {inspected_repo.current_branch or 'HEAD'} onto isolated branch "
+        f"`foundry/{run.id}` (your working tree stays untouched)."
+        if inspected_repo is not None
+        else ""
+    )
     reply_body = (
         f"Initialized run {run.id} for {project_slug} with {len(registered_agents)} active "
         f"agents across 3 layers (L1 orchestrators: {layer_counts[1]}, L2 domain leads: "
-        f"{layer_counts[2]}, L3 implementers & verifiers: {layer_counts[3]}){key_summary}. "
-        f"{next_note}"
+        f"{layer_counts[2]}, L3 implementers & verifiers: {layer_counts[3]}){key_summary}."
+        f"{branch_note} {next_note}"
     )
     orch_msg = await st.repo.post_message(
         thread_id=thread_id,
@@ -399,6 +441,8 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
             "phase": run.phase,
             "agents_registered": len(registered_agents),
             "orchestration_started": will_orchestrate,
+            "repo_mode": repo_mode,
+            "integration_branch": f"foundry/{run.id}" if repo_mode == "existing_repo" else "main",
         },
     )
     await st.repo.emit_event(
@@ -419,6 +463,8 @@ async def create_run_chat(body: CreateRunRequest, request: Request) -> ChatRunCr
                 app_name=project_slug,
                 task_slug=project_slug,
                 execution_mode=body.execution_mode,
+                repo_mode=repo_mode,
+                repo_path=resolved_repo_path,
             )
         except RuntimeError as exc:
             await st.repo.post_message(
@@ -1388,6 +1434,58 @@ async def get_settings_runtime(request: Request) -> RuntimeSettingsResponse:
         sandbox_provider=sandbox_name,
         modal_configured=modal_ok,
         modal_app_name=app_name,
+        default_repo_path=(str(st.default_repo_path) if st.default_repo_path is not None else None),
+        blackboard_backend=st.blackboard_backend,
+    )
+
+
+@api_router.get("/repos/inspect", response_model=RepoInspectResponse)
+async def inspect_repo_endpoint(
+    path: Annotated[str, Query(min_length=1)],
+    request: Request,
+) -> RepoInspectResponse:
+    st = _state(request)
+    if st.storage_mode == "db":
+        raise HTTPException(
+            status_code=400,
+            detail="Local repository inspection is disabled in Cloud Web mode.",
+        )
+    try:
+        inspected = await inspect_local_repo(Path(path.strip()))
+    except (ValueError, WorkspaceViolationError, GitError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return RepoInspectResponse(**inspected.model_dump())
+
+
+@api_router.get("/settings/acp", response_model=ACPServersResponse)
+async def get_settings_acp_servers(request: Request) -> ACPServersResponse:
+    st = _state(request)
+    available = st.storage_mode != "db"
+    return ACPServersResponse(
+        available_in_current_mode=available,
+        servers=list_acp_servers(available_in_current_mode=available),
+    )
+
+
+@api_router.post("/settings/acp/{agent_id}/probe", response_model=ACPProbeResponse)
+async def probe_settings_acp_server(agent_id: str, request: Request) -> ACPProbeResponse:
+    st = _state(request)
+    if st.storage_mode == "db":
+        raise HTTPException(
+            status_code=400,
+            detail="Local ACP agent runtimes are unavailable in Cloud Web mode (A7-2).",
+        )
+    cfg = get_acp_server(agent_id)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail=f"Unknown ACP agent runtime: {agent_id}")
+    ok, init_res, err = await probe_acp_server(cfg)
+    return ACPProbeResponse(
+        agent_id=cfg.id,
+        ok=ok,
+        server_name=init_res.server_name if init_res else None,
+        server_version=init_res.server_version if init_res else None,
+        protocol_version=init_res.protocol_version if init_res else None,
+        error=err,
     )
 
 
@@ -1665,6 +1763,8 @@ async def _validate_slot_refs(
     user_id: str,
     slot: AgentSlotConfig,
     existing_slots: list[AgentSlotConfig],
+    *,
+    cloud_mode: bool = False,
 ) -> None:
     models_cfg = ensure_subscription_provider(await store.load_models(user_id))
     if slot.model_profile not in models_cfg.profiles:
@@ -1672,7 +1772,18 @@ async def _validate_slot_refs(
             status_code=400,
             detail=f"Unknown model profile '{slot.model_profile}'",
         )
-    if slot.auth_source == "api_key":
+    if slot.auth_source == "acp_agent":
+        if cloud_mode:
+            raise HTTPException(
+                status_code=400,
+                detail="ACP local agent runtimes are unavailable in Cloud Web mode (A7-2).",
+            )
+        if not slot.acp_agent_id or get_acp_server(slot.acp_agent_id) is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown ACP agent runtime '{slot.acp_agent_id}'.",
+            )
+    elif slot.auth_source == "api_key":
         if not slot.api_key_var:
             raise HTTPException(
                 status_code=400,
@@ -1749,13 +1860,20 @@ async def create_settings_agent(
             model_profile=body.model_profile,
             auth_source=body.auth_source,
             api_key_var=body.api_key_var,
+            acp_agent_id=body.acp_agent_id,
             model_name=body.model_name,
             enabled=body.enabled,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    await _validate_slot_refs(store, user_id, slot, roster.agents)
+    await _validate_slot_refs(
+        store,
+        user_id,
+        slot,
+        roster.agents,
+        cloud_mode=st.storage_mode == "db",
+    )
     updated = AgentRosterConfig(agents=[*roster.agents, slot])
     await store.save_roster(user_id, updated)
     return updated
@@ -1802,6 +1920,14 @@ async def update_settings_agent(
         patch["api_key_var"] = body.api_key_var
         if body.auth_source is None:
             patch["auth_source"] = "api_key"
+    if body.clear_acp_agent:
+        patch["acp_agent_id"] = None
+        if body.auth_source is None and current.auth_source == "acp_agent":
+            patch["auth_source"] = "profile_default"
+    elif body.acp_agent_id is not None:
+        patch["acp_agent_id"] = body.acp_agent_id
+        if body.auth_source is None:
+            patch["auth_source"] = "acp_agent"
     if body.clear_model_name:
         patch["model_name"] = None
     elif body.model_name is not None:
@@ -1814,7 +1940,13 @@ async def update_settings_agent(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    await _validate_slot_refs(store, user_id, updated_slot, roster.agents)
+    await _validate_slot_refs(
+        store,
+        user_id,
+        updated_slot,
+        roster.agents,
+        cloud_mode=st.storage_mode == "db",
+    )
     new_list = [updated_slot if item.id == agent_id else item for item in roster.agents]
     updated = AgentRosterConfig(agents=new_list)
     await store.save_roster(user_id, updated)

@@ -22,6 +22,8 @@ import { TelemetryHub } from "./components/TelemetryHub";
 import { WorkspaceHub, type WorkspaceTab } from "./components/WorkspaceHub";
 import { useTheme } from "./hooks/useTheme";
 import type {
+  ACPProbeResponse,
+  ACPServersResponse,
   AgentAuthSource,
   AgentLayer,
   AgentRecord,
@@ -45,6 +47,8 @@ import type {
   OpenAISubscriptionStatus,
   ProjectSummary,
   ProviderCatalogEntry,
+  RepoInspectResponse,
+  RepoMode,
   RunRecord,
   RuntimeSettingsResponse,
   TaskRecord,
@@ -93,6 +97,7 @@ export function App({ accountSlot }: AppProps = {}) {
   const [roster, setRoster] = useState<AgentRosterConfig | null>(null);
   const [catalog, setCatalog] = useState<ProviderCatalogEntry[]>([]);
   const [openAiSub, setOpenAiSub] = useState<OpenAISubscriptionStatus | null>(null);
+  const [acpServers, setAcpServers] = useState<ACPServersResponse | null>(null);
   const [keyModelsMap, setKeyModelsMap] = useState<Record<string, string[]>>({});
   const [events, setEvents] = useState<BlackboardEvent[]>([]);
 
@@ -141,6 +146,7 @@ export function App({ accountSlot }: AppProps = {}) {
         rosterCfg,
         catalogResp,
         subStatus,
+        acpResp,
       ] = await Promise.all([
         api.listProjects(),
         api.listRuns(),
@@ -153,6 +159,7 @@ export function App({ accountSlot }: AppProps = {}) {
         api.getAgentRoster(),
         api.getProviderCatalog(),
         api.getOpenAISubscriptionStatus(),
+        api.getAcpServers(),
       ]);
       setProjects(projs);
       setRuns(runList);
@@ -165,6 +172,7 @@ export function App({ accountSlot }: AppProps = {}) {
       setRoster(rosterCfg);
       setCatalog(catalogResp.providers);
       setOpenAiSub(subStatus);
+      setAcpServers(acpResp);
       // Keep clean New Chat landing when selectedRunId is null; only clear if run disappeared
       setSelectedRunId((prev) =>
         prev && runList.some((r) => r.id === prev) ? prev : null
@@ -281,7 +289,8 @@ export function App({ accountSlot }: AppProps = {}) {
           ev.type.startsWith("preview.") ||
           ev.type.startsWith("gate.") ||
           ev.type.startsWith("workspace.") ||
-          ev.type.startsWith("main.")
+          ev.type.startsWith("main.") ||
+          ev.type === "acp.permission_denied"
         ) {
           if (ev.type.startsWith("workspace.") || ev.type.startsWith("main.")) {
             setWorkspaceCodeRefresh((n) => n + 1);
@@ -315,6 +324,8 @@ export function App({ accountSlot }: AppProps = {}) {
     project_id?: string;
     autonomy_preset?: AutonomyConfig["preset"];
     auto_start?: boolean;
+    repo_mode?: RepoMode;
+    repo_path?: string | null;
   }) => {
     try {
       const created = await api.createRun(payload);
@@ -556,6 +567,29 @@ export function App({ accountSlot }: AppProps = {}) {
     }
   };
 
+  const handleProbeAcpServer = async (agentId: string): Promise<ACPProbeResponse> => {
+    try {
+      const res = await api.probeAcpServer(agentId);
+      setError(null);
+      return res;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setError(msg);
+      return {
+        agent_id: agentId,
+        ok: false,
+        server_name: null,
+        server_version: null,
+        protocol_version: null,
+        error: msg,
+      };
+    }
+  };
+
+  const handleInspectRepo = async (repoPath: string): Promise<RepoInspectResponse> => {
+    return api.inspectLocalRepo(repoPath);
+  };
+
   const handleCreateAgentSlot = async (payload: {
     name: string;
     layer: AgentLayer;
@@ -565,6 +599,7 @@ export function App({ accountSlot }: AppProps = {}) {
     model_profile: string;
     auth_source?: AgentAuthSource;
     api_key_var?: string | null;
+    acp_agent_id?: string | null;
     model_name?: string | null;
     enabled?: boolean;
   }) => {
@@ -587,8 +622,10 @@ export function App({ accountSlot }: AppProps = {}) {
       model_profile?: string;
       auth_source?: AgentAuthSource;
       api_key_var?: string | null;
+      acp_agent_id?: string | null;
       model_name?: string | null;
       clear_api_key?: boolean;
+      clear_acp_agent?: boolean;
       clear_model_name?: boolean;
       enabled?: boolean;
     }
@@ -716,6 +753,7 @@ export function App({ accountSlot }: AppProps = {}) {
   const pendingDecisionsCount = decisions.filter((d) => d.status === "pending").length;
   const enabledAgentCount = (roster?.agents ?? []).filter((a) => a.enabled).length;
   const savedKeysCount = apiKeys?.keys.length ?? 0;
+  const cloudMode = isCloudBackendConfigured() || acpServers?.available_in_current_mode === false;
 
   return (
     <div
@@ -883,10 +921,13 @@ export function App({ accountSlot }: AppProps = {}) {
         {section === "stream" && !activeRun && (
           <NewChatView
             defaultProjectName={cleanProject?.name ?? "app"}
+            cloudMode={cloudMode}
+            defaultRepoPath={runtimeSettings?.default_repo_path ?? null}
             autonomy={autonomy}
             roster={roster}
             onAutonomyChange={async (preset) => handleAutonomyPatch({ preset })}
             onOpenAgentsStudio={() => openInspector("agents")}
+            onInspectRepo={handleInspectRepo}
             onStartChat={handleStartChat}
           />
         )}
@@ -960,6 +1001,8 @@ export function App({ accountSlot }: AppProps = {}) {
             apiKeys={apiKeys}
             catalog={catalog}
             openAiSub={openAiSub}
+            acpServers={acpServers}
+            cloudMode={cloudMode}
             keyModelsMap={keyModelsMap}
             onCreateAgentSlot={handleCreateAgentSlot}
             onUpdateAgentSlot={handleUpdateAgentSlot}
@@ -979,6 +1022,8 @@ export function App({ accountSlot }: AppProps = {}) {
             apiKeys={apiKeys}
             catalog={catalog}
             openAiSub={openAiSub}
+            acpServers={acpServers}
+            cloudMode={cloudMode}
             keyModelsMap={keyModelsMap}
             activeRunId={selectedRunId}
             runAgents={agents}
@@ -1014,6 +1059,8 @@ export function App({ accountSlot }: AppProps = {}) {
           apiKeys={apiKeys}
           catalog={catalog}
           openAiSub={openAiSub}
+          acpServers={acpServers}
+          cloudMode={cloudMode}
           keyModelsMap={keyModelsMap}
           onCreateAgentSlot={handleCreateAgentSlot}
           onUpdateAgentSlot={handleUpdateAgentSlot}
@@ -1025,6 +1072,7 @@ export function App({ accountSlot }: AppProps = {}) {
           onDeleteApiKey={handleDeleteApiKey}
           onFetchKeyModels={handleFetchKeyModels}
           onToggleOpenAiSub={handleToggleOpenAiSub}
+          onProbeAcpServer={handleProbeAcpServer}
           onTestConnection={handleTestConnection}
           decisions={decisions}
           onResolveDecision={handleResolveDecision}

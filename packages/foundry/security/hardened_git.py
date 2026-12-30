@@ -206,6 +206,60 @@ class HardenedGit:
         out = await self._run_checked(repo_or_wt, ["rev-parse", ref])
         return out.strip()
 
+    async def current_branch(self, repo_dir: Path) -> str:
+        out = await self._run_checked(repo_dir, ["rev-parse", "--abbrev-ref", "HEAD"])
+        return out.strip()
+
+    async def is_dirty(self, repo_dir: Path) -> bool:
+        out = await self._run_checked(repo_dir, ["status", "--porcelain"])
+        return bool(out.strip())
+
+    async def clone_local(
+        self,
+        source_repo: Path,
+        dest_dir: Path,
+        *,
+        branch_name: str | None = None,
+        ignored_dirs: frozenset[str] = frozenset(),
+    ) -> str:
+        await asyncio.to_thread(
+            validate_workspace_tree,
+            source_repo,
+            ignore_git_dir=True,
+            ignored_dirs=ignored_dirs,
+        )
+        resolved_src = await asyncio.to_thread(source_repo.resolve)
+        await asyncio.to_thread(dest_dir.parent.mkdir, parents=True, exist_ok=True)
+        safe_src = resolved_src.as_posix()
+        cmd = [
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            f"safe.directory={safe_src}",
+            "clone",
+            "--no-hardlinks",
+            str(resolved_src),
+            str(dest_dir),
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            env=self._clean_env(),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _out_b, err_b = await proc.communicate()
+        if (proc.returncode or 0) != 0:
+            err_text = err_b.decode("utf-8", errors="replace").strip()
+            raise GitError(f"git clone failed (exit {proc.returncode}): {err_text}")
+
+        await self.assert_no_git_symlinks(dest_dir)
+        if branch_name:
+            await self._run_checked(dest_dir, ["checkout", "-b", branch_name])
+        return await self.head_sha(dest_dir, "HEAD")
+
     async def branch_exists(self, repo_dir: Path, branch: str) -> bool:
         rc, _, _ = await self._run_git(
             repo_dir, ["show-ref", "--verify", "--quiet", f"refs/heads/{branch}"]

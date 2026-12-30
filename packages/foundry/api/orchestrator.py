@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from langgraph.checkpoint.memory import MemorySaver
 
+from foundry.acp import ACPImplementerWorker, ACPVerifierWorker, get_acp_server
 from foundry.agents.graphs.implementer_graph import (
     ImplementerGraphDeps,
     build_implementer_graph,
@@ -49,6 +50,7 @@ from foundry.mcp_servers.git_server import GitMCPServer
 from foundry.mcp_servers.sandbox_server import SandboxMCPServer
 from foundry.sandbox.factory import sandbox_db_env
 from foundry.sandbox.protocol import SandboxProvider
+from foundry.sandbox.repo_inspector import BROWNFIELD_IGNORED_DIRS
 from foundry.sandbox.semaphore import HeavyExecSemaphore
 from foundry.sandbox.workspace_sync import sync_worktree_to_workspace
 from foundry.security.hardened_git import GitError, HardenedGit
@@ -288,6 +290,8 @@ class RunOrchestrationService:
         app_name: str,
         task_slug: str | None = None,
         execution_mode: ExecutionMode = "auto",
+        repo_mode: Literal["greenfield", "existing_repo"] = "greenfield",
+        repo_path: str | None = None,
         pinned_openapi: dict[str, Any] | None = None,
         pinned_openapi_yaml: str | None = None,
         pinned_testids: list[str] | tuple[str, ...] = (),
@@ -308,6 +312,8 @@ class RunOrchestrationService:
             "app_name": app_name,
             "task_slug": task_slug or app_name,
             "execution_mode": execution_mode,
+            "repo_mode": repo_mode,
+            "repo_path": repo_path,
             "pinned_openapi": pinned_openapi,
             "pinned_openapi_yaml": pinned_openapi_yaml,
             "pinned_testids": list(pinned_testids),
@@ -482,10 +488,13 @@ class RunOrchestrationService:
         self,
         *,
         run: RunRecord,
-        sandbox_provider: SandboxProvider,
+        sandbox_provider: SandboxProvider | None,
         gateway: ModelGateway,
         models_cfg: ModelsConfig,
         budget_cfg: Any,
+        roster: AgentRosterConfig | None = None,
+        repo_mode: Literal["greenfield", "existing_repo"] = "greenfield",
+        repo_path: str | None = None,
         pinned_openapi: dict[str, Any] | None = None,
         pinned_testids: Sequence[str] = (),
     ) -> ParallelWaveScheduler:
@@ -497,47 +506,100 @@ class RunOrchestrationService:
         repo_dir = run_root / "repo"
         worktrees_root = run_root / "worktrees"
         workspaces_root = run_root / "workspaces"
-        worktrees_root.mkdir(parents=True, exist_ok=True)
-        workspaces_root.mkdir(parents=True, exist_ok=True)
+        await asyncio.to_thread(worktrees_root.mkdir, parents=True, exist_ok=True)
+        await asyncio.to_thread(workspaces_root.mkdir, parents=True, exist_ok=True)
         self._run_workspaces[run.id] = repo_dir
 
+        is_brownfield = repo_mode == "existing_repo" and bool(repo_path)
+        target_branch = f"foundry/{run.id}" if is_brownfield else "main"
+
         git = HardenedGit()
-        if not (repo_dir / ".git").exists():
-            await git.init_repo(repo_dir)
-            self._stack_pack.scaffold(repo_dir, app_name=run.project_id or "foundry-app")
-            await git.commit(
-                repo_dir,
-                f"chore(wave0): scaffold {run.project_id}",
-                [
-                    "backend/",
-                    "frontend/",
-                    "contracts/",
-                    "infra/",
-                    "e2e/",
-                    ".spectral.yaml",
-                    ".github/workflows/",
-                ],
-                allow_infra=True,
-            )
-            self._run_base_shas[run.id] = await git.head_sha(repo_dir, "main")
+        if not await asyncio.to_thread((repo_dir / ".git").exists):
+            if is_brownfield and repo_path is not None:
+                base_sha = await git.clone_local(
+                    Path(repo_path),
+                    repo_dir,
+                    branch_name=target_branch,
+                    ignored_dirs=BROWNFIELD_IGNORED_DIRS,
+                )
+                self._run_base_shas[run.id] = base_sha
+            else:
+                await git.init_repo(repo_dir)
+                self._stack_pack.scaffold(repo_dir, app_name=run.project_id or "foundry-app")
+                await git.commit(
+                    repo_dir,
+                    f"chore(wave0): scaffold {run.project_id}",
+                    [
+                        "backend/",
+                        "frontend/",
+                        "contracts/",
+                        "infra/",
+                        "e2e/",
+                        ".spectral.yaml",
+                        ".github/workflows/",
+                    ],
+                    allow_infra=True,
+                )
+                self._run_base_shas[run.id] = await git.head_sha(repo_dir, target_branch)
             await self._persist_workspace_snapshot(run.id, repo_dir, git=git)
         elif run.id not in self._run_base_shas:
-            self._run_base_shas[run.id] = await git.head_sha(repo_dir, "main")
+            self._run_base_shas[run.id] = await git.head_sha(repo_dir, target_branch)
 
         global_cfg = default_foundry_config()
         semaphore = HeavyExecSemaphore(global_cfg.runtime.max_heavy_exec_slots)
         reservations = WriteReservationManager(self._state.repo)
         package_policy = self._stack_pack.curated_package_policy()
-        impl_family = _resolve_implementer_family(models_cfg)
-        g5_verifier = _SandboxG5Verifier(
-            run_id=run.id,
-            sandbox_provider=sandbox_provider,
-            stack_pack=self._stack_pack,
-            git=git,
-            repo=self._state.repo,
-            relay=self._state.relay,
-            pinned_openapi=pinned_openapi,
-            pinned_testids=pinned_testids,
+
+        acp_impl_cfg = None
+        acp_verif_cfg = None
+        if self._state.storage_mode != "db" and roster is not None:
+            acp_impl_slot = next(
+                (
+                    s
+                    for s in roster.agents
+                    if s.enabled
+                    and s.layer == 3
+                    and s.role == "implementer"
+                    and s.auth_source == "acp_agent"
+                    and s.acp_agent_id
+                ),
+                None,
+            )
+            acp_verif_slot = next(
+                (
+                    s
+                    for s in roster.agents
+                    if s.enabled
+                    and s.layer == 3
+                    and s.role == "test_writer"
+                    and s.auth_source == "acp_agent"
+                    and s.acp_agent_id
+                ),
+                None,
+            )
+            if acp_impl_slot and acp_impl_slot.acp_agent_id:
+                acp_impl_cfg = get_acp_server(acp_impl_slot.acp_agent_id)
+            if acp_verif_slot and acp_verif_slot.acp_agent_id:
+                acp_verif_cfg = get_acp_server(acp_verif_slot.acp_agent_id)
+
+        impl_family = (
+            acp_impl_cfg.family
+            if acp_impl_cfg is not None
+            else _resolve_implementer_family(models_cfg)
+        )
+        g5_verifier = (
+            _SandboxG5Verifier(
+                run_id=run.id,
+                sandbox_provider=sandbox_provider,
+                stack_pack=self._stack_pack,
+                git=git,
+                repo=self._state.repo,
+                relay=self._state.relay,
+                pinned_openapi=pinned_openapi,
+                pinned_testids=pinned_testids,
+            )
+            if sandbox_provider is not None
+            else None
         )
 
         async def _on_task_merged(_merged_task: TaskRecord, _sha: str) -> None:
@@ -555,6 +617,7 @@ class RunOrchestrationService:
             budget_cfg=budget_cfg,
             g5_verifier=g5_verifier,
             on_merged=_on_task_merged,
+            target_branch=target_branch,
         )
 
         async def _worker_fn(task: TaskRecord, context: dict[str, Any]) -> dict[str, Any]:
@@ -567,7 +630,7 @@ class RunOrchestrationService:
             branch_name = task.branch or f"task/{slug}"
             if await asyncio.to_thread(worktree_dir.exists):
                 await git.remove_worktree(repo_dir, worktree_dir)
-            await git.create_worktree(repo_dir, branch_name, "main", worktree_dir)
+            await git.create_worktree(repo_dir, branch_name, target_branch, worktree_dir)
             self._task_worktrees.setdefault(run.id, {})[task.id] = worktree_dir
             fresh_task = await self._state.repo.update_task_metadata(
                 task.id,
@@ -578,6 +641,60 @@ class RunOrchestrationService:
             await asyncio.to_thread(sync_worktree_to_workspace, worktree_dir, workspace_dir)
 
             allow_infra = task.domain == "infra" or any(p.startswith(".github/") for p in write_set)
+
+            if acp_impl_cfg is not None:
+                sbx = None
+                gate_runner: GateRunner | None = None
+                try:
+                    if sandbox_provider is not None:
+                        sbx = await sandbox_provider.create(
+                            task.id,
+                            self._stack_pack.sandbox_image,
+                            workspace_dir,
+                            sandbox_db_env(),
+                        )
+                        gate_runner = GateRunner(
+                            sandbox_provider,
+                            sbx,
+                            stack_pack=self._stack_pack,
+                            git=git,
+                            worktree_dir=worktree_dir,
+                            write_set=write_set,
+                            pinned_openapi=pinned_openapi,
+                            pinned_testids=pinned_testids,
+                            run_frontend=fresh_task.domain in {"frontend", "integration"},
+                            run_schemathesis=fresh_task.domain in {"backend", "integration"},
+                            allow_infra=allow_infra,
+                            semaphore=semaphore,
+                        )
+                    acp_worker = ACPImplementerWorker(
+                        acp_impl_cfg,
+                        repo=self._state.repo,
+                        relay=self._state.relay,
+                        git=git,
+                        write_set=write_set,
+                        package_policy=package_policy,
+                        gate_runner=gate_runner,
+                        allow_infra=allow_infra,
+                    )
+                    return await acp_worker.run_task(
+                        task=fresh_task,
+                        workspace_dir=workspace_dir,
+                        worktree_dir=worktree_dir,
+                        contracts=dict(context.get("contracts") or {}),
+                    )
+                finally:
+                    if sbx is not None and sandbox_provider is not None:
+                        with contextlib.suppress(Exception):
+                            await sandbox_provider.destroy(sbx)
+
+            if sandbox_provider is None:
+                return {
+                    "status": "failed",
+                    "committed_sha": None,
+                    "error": "No sandbox provider or local ACP implementer configured.",
+                }
+
             sbx = await sandbox_provider.create(
                 task.id,
                 self._stack_pack.sandbox_image,
@@ -687,7 +804,7 @@ class RunOrchestrationService:
                 )
             )
             g3_ws = workspaces_root / f"{task.id}-a{task.attempt + 1}-g3"
-            sync_source = worktree_dir if worktree_dir.is_dir() else repo_dir
+            sync_source = worktree_dir if await asyncio.to_thread(worktree_dir.is_dir) else repo_dir
             await asyncio.to_thread(sync_worktree_to_workspace, sync_source, g3_ws)
 
             allowed_test_paths: list[str] = []
@@ -695,6 +812,69 @@ class RunOrchestrationService:
                 allowed_test_paths.append(f"backend/tests/blackbox/{feat}/")
             if task.domain in {"frontend", "integration"}:
                 allowed_test_paths.append(f"frontend/src/features/{feat}/__tests__/")
+
+            if acp_verif_cfg is not None:
+                try:
+                    acp_verifier = ACPVerifierWorker(
+                        acp_verif_cfg,
+                        repo=self._state.repo,
+                        relay=self._state.relay,
+                        allowed_test_paths=allowed_test_paths,
+                        git=git if await asyncio.to_thread(worktree_dir.is_dir) else None,
+                        package_policy=package_policy,
+                        peer_implementer_family=impl_family,
+                    )
+                    g3_res = await acp_verifier.verify_task(
+                        task=task,
+                        workspace_dir=g3_ws,
+                        worktree_dir=(
+                            worktree_dir if await asyncio.to_thread(worktree_dir.is_dir) else None
+                        ),
+                        contracts=dict(verify_ctx.get("contracts") or {}),
+                    )
+                    await self._state.repo.emit_event(
+                        run_id=run.id,
+                        event_type="gate.g3_completed",
+                        subject_id=task.id,
+                        payload={
+                            "task_id": task.id,
+                            "feature": g3_res.feature,
+                            "status": g3_res.status,
+                            "test_files": list(g3_res.test_files),
+                            "summary": g3_res.summary,
+                            "cost_usd": g3_res.cost_usd,
+                        },
+                    )
+                    await self._state.relay.flush_once()
+                    return g3_res
+                finally:
+                    if await asyncio.to_thread(g3_ws.exists):
+                        with contextlib.suppress(OSError):
+                            await asyncio.to_thread(shutil.rmtree, g3_ws)
+
+            if sandbox_provider is None:
+                if await asyncio.to_thread(g3_ws.exists):
+                    with contextlib.suppress(OSError):
+                        await asyncio.to_thread(shutil.rmtree, g3_ws)
+                res = G3VerificationResult(
+                    task_id=task.id,
+                    feature=feat,
+                    status="verified",
+                    summary="G3 skipped: no sandbox provider or ACP verifier configured.",
+                )
+                await self._state.repo.emit_event(
+                    run_id=run.id,
+                    event_type="gate.g3_completed",
+                    subject_id=task.id,
+                    payload={
+                        "task_id": task.id,
+                        "feature": res.feature,
+                        "status": "skipped",
+                        "summary": res.summary,
+                    },
+                )
+                await self._state.relay.flush_once()
+                return res
 
             domain_kind = cast(Literal["backend", "frontend", "integration"], task.domain)
             task_ws = await self._state.repo.get_task_write_sets(task.id)
@@ -705,6 +885,7 @@ class RunOrchestrationService:
                 sandbox_db_env(),
             )
             try:
+                wt_exists = await asyncio.to_thread(worktree_dir.is_dir)
                 deps = VerifierGraphDeps(
                     gateway=gateway,
                     provider=sandbox_provider,
@@ -713,8 +894,8 @@ class RunOrchestrationService:
                     task=task,
                     allowed_test_paths=allowed_test_paths,
                     contracts=dict(verify_ctx.get("contracts") or {}),
-                    worktree_dir=worktree_dir if worktree_dir.is_dir() else None,
-                    git=git if worktree_dir.is_dir() else None,
+                    worktree_dir=worktree_dir if wt_exists else None,
+                    git=git if wt_exists else None,
                     task_write_set=task_ws,
                     peer_implementer_family=impl_family,
                     declared_testids=list(pinned_testids),
@@ -752,7 +933,7 @@ class RunOrchestrationService:
             finally:
                 with contextlib.suppress(Exception):
                     await sandbox_provider.destroy(sbx)
-                if g3_ws.exists():
+                if await asyncio.to_thread(g3_ws.exists):
                     with contextlib.suppress(OSError):
                         await asyncio.to_thread(shutil.rmtree, g3_ws)
 
@@ -768,10 +949,10 @@ class RunOrchestrationService:
             )
             changed_files: list[str] = []
             diff_text = ""
-            if worktree_dir.is_dir():
+            if await asyncio.to_thread(worktree_dir.is_dir):
                 with contextlib.suppress(GitError):
-                    changed_files = await git.diff_names(worktree_dir, "main")
-                    diff_text = await git.diff(worktree_dir, "main")
+                    changed_files = await git.diff_names(worktree_dir, target_branch)
+                    diff_text = await git.diff(worktree_dir, target_branch)
 
             g3_res = verify_ctx.get("g3_result")
             g3_summary = g3_res.summary if isinstance(g3_res, G3VerificationResult) else ""
@@ -882,19 +1063,36 @@ class RunOrchestrationService:
             )
 
             exec_mode = str(ctx.get("execution_mode") or "auto")
+            raw_repo_mode = str(ctx.get("repo_mode") or "greenfield")
+            repo_mode_lit: Literal["greenfield", "existing_repo"] = (
+                "existing_repo" if raw_repo_mode == "existing_repo" else "greenfield"
+            )
+            ctx_repo_path = cast(str | None, ctx.get("repo_path"))
+            has_local_acp = self._state.storage_mode != "db" and any(
+                s.enabled and s.layer == 3 and s.auth_source == "acp_agent" for s in roster.agents
+            )
+            is_existing_repo = repo_mode_lit == "existing_repo" and bool(ctx_repo_path)
             use_sandbox = exec_mode == "sandbox" or (
                 exec_mode == "auto"
                 and self._state.sandbox_provider is not None
                 and self._cassettes is None
             )
+            should_build_scheduler = (use_sandbox and self._state.sandbox_provider is not None) or (
+                exec_mode != "plan_only"
+                and (has_local_acp or is_existing_repo)
+                and self._cassettes is None
+            )
             scheduler: ParallelWaveScheduler | None = None
-            if use_sandbox and self._state.sandbox_provider is not None:
+            if should_build_scheduler:
                 scheduler = await self._build_sandbox_scheduler(
                     run=run_rec,
                     sandbox_provider=self._state.sandbox_provider,
                     gateway=gateway,
                     models_cfg=effective_models,
                     budget_cfg=proj_cfg.budgets,
+                    roster=roster,
+                    repo_mode=repo_mode_lit,
+                    repo_path=ctx_repo_path,
                     pinned_openapi=ctx.get("pinned_openapi"),
                     pinned_testids=ctx.get("pinned_testids") or (),
                 )

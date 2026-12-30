@@ -58,6 +58,8 @@ class DaemonState:
     preview_workspace_dirs: dict[str, Path] = field(default_factory=dict)
     max_active_preview_sandboxes: int = 4
     checkpoint_dsn: str | None = None
+    default_repo_path: Path | None = None
+    blackboard_backend: Literal["sqlite", "postgres", "json", "memory"] = "memory"
     orchestrator: RunOrchestrationService | None = None
     on_startup: Callable[[], Awaitable[None]] | None = None
     on_shutdown: Callable[[], Awaitable[None]] | None = None

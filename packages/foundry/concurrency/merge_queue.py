@@ -142,6 +142,7 @@ class SerialMergeQueue:
         g5_verifier: G5Verifier | None = None,
         schema_refresher: SchemaTemplateRefresher | None = None,
         on_merged: Callable[[TaskRecord, str], Awaitable[None]] | None = None,
+        target_branch: str = "main",
     ) -> None:
         self._repo = repo
         self._git = git
@@ -156,6 +157,7 @@ class SerialMergeQueue:
         self._g5_verifier = g5_verifier
         self._schema_refresher = schema_refresher
         self._on_merged = on_merged
+        self._target_branch = target_branch
         self._queue_lock = asyncio.Lock()
 
     async def _cleanup_branch_and_worktree(self, worktree_dir: Path, branch_name: str) -> None:
@@ -276,7 +278,7 @@ class SerialMergeQueue:
             )
             workspace_dir = self._workspaces_root / task.id
             branch_name = task.branch or f"task/{task.id}"
-            main_sha = await self._git.head_sha(self._repo_dir, "main")
+            main_sha = await self._git.head_sha(self._repo_dir, self._target_branch)
             write_set = await self._repo.get_task_write_sets(task.id)
             allow_infra = task.domain == "infra"
 
@@ -317,9 +319,9 @@ class SerialMergeQueue:
                         allow_infra=allow_infra,
                     )
 
-            # Step 2: 3-tier rebase onto main (clean -> Integration Agent -> rerun)
+            # Step 2: 3-tier rebase onto target branch (clean -> Integration Agent -> rerun)
             resolution_tier: Literal["clean", "integration_agent", "rerun", "failed"] = "clean"
-            rebased, conflicts = await self._git.rebase_onto(worktree_dir, "main")
+            rebased, conflicts = await self._git.rebase_onto(worktree_dir, self._target_branch)
             if not rebased:
                 resolved = False
                 if self._conflict_resolver is not None:
@@ -390,8 +392,10 @@ class SerialMergeQueue:
                         reason=g5_report.summary(),
                     )
 
-            # Step 5: Fast-forward main, refresh app_template on schema merge, release & emit
-            new_main_sha = await self._git.fast_forward_branch(self._repo_dir, "main", branch_name)
+            # Step 5: Fast-forward target branch, refresh app_template on schema merge & emit
+            new_main_sha = await self._git.fast_forward_branch(
+                self._repo_dir, self._target_branch, branch_name
+            )
             if task.kind == "schema" and self._schema_refresher is not None:
                 await self._schema_refresher.refresh(worktree_dir=self._repo_dir, task=task)
 
@@ -409,6 +413,7 @@ class SerialMergeQueue:
                 subject_id=task.id,
                 payload={
                     "sha": new_main_sha,
+                    "branch": self._target_branch,
                     "task_id": task.id,
                     "kind": task.kind,
                     "domain": task.domain,
@@ -425,5 +430,5 @@ class SerialMergeQueue:
                 merged_sha=new_main_sha,
                 resolution_tier=resolution_tier,
                 spawned_integration_task_id=spawned_id,
-                detail="Merged cleanly onto main",
+                detail=f"Merged cleanly onto {self._target_branch}",
             )

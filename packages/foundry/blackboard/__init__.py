@@ -47,6 +47,7 @@ from foundry.blackboard.repository import (
     PostgresBlackboardRepository,
     StaleWriteError,
 )
+from foundry.blackboard.sqlite_repo import SQLiteBlackboardRepository
 
 __all__ = [
     "AgentRecord",
@@ -76,6 +77,7 @@ __all__ = [
     "PostgresBlackboardRepository",
     "ReservationConflict",
     "RunRecord",
+    "SQLiteBlackboardRepository",
     "StaleWriteError",
     "TaskRecord",
     "TaskStatus",

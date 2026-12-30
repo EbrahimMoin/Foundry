@@ -7,6 +7,7 @@ from typing import Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field
 
+from foundry.acp.protocol import ACPServerStatus
 from foundry.blackboard.models import (
     AgentRecord,
     ContractVersionRecord,
@@ -178,6 +179,8 @@ class RuntimeSettingsResponse(BaseModel):
     sandbox_provider: Literal["modal", "docker", "replay_mock", "unconfigured"] = "docker"
     modal_configured: bool = False
     modal_app_name: str | None = None
+    default_repo_path: str | None = None
+    blackboard_backend: Literal["sqlite", "postgres", "json", "memory"] = "postgres"
 
 
 PreviewEnv = Literal["sandbox", "local", "staging", "production"]
@@ -216,6 +219,8 @@ class CreateRunRequest(BaseModel):
     budget_usd: float | None = Field(default=None, ge=0.0)
     auto_start: bool = True
     execution_mode: ExecutionMode = "auto"
+    repo_mode: Literal["greenfield", "existing_repo"] = "greenfield"
+    repo_path: str | None = None
 
 
 class RunStartOrchestrationRequest(BaseModel):
@@ -394,6 +399,7 @@ class AgentSlotCreateRequest(BaseModel):
     model_profile: str = "@coder"
     auth_source: AgentAuthSource = "profile_default"
     api_key_var: str | None = None
+    acp_agent_id: str | None = None
     model_name: str | None = None
     enabled: bool = True
 
@@ -409,12 +415,47 @@ class AgentSlotUpdateRequest(BaseModel):
     model_profile: str | None = None
     auth_source: AgentAuthSource | None = None
     api_key_var: str | None = None
+    acp_agent_id: str | None = None
     model_name: str | None = None
     enabled: bool | None = None
     clear_api_key: bool = False
+    clear_acp_agent: bool = False
     clear_model_name: bool = False
     clear_parent: bool = False
     clear_domain: bool = False
+
+
+class ACPServersResponse(BaseModel):
+    """Catalog and local install status of official stdio ACP agent runtimes."""
+
+    available_in_current_mode: bool = True
+    servers: list[ACPServerStatus] = Field(default_factory=list)
+
+
+class ACPProbeResponse(BaseModel):
+    """Result of probing a local ACP binary with the JSON-RPC `initialize` handshake."""
+
+    agent_id: str
+    ok: bool
+    server_name: str | None = None
+    server_version: str | None = None
+    protocol_version: int | None = None
+    error: str | None = None
+
+
+class RepoInspectResponse(BaseModel):
+    """Sanitized metadata for an existing local git repository."""
+
+    path: str
+    name: str
+    is_git_repo: bool = False
+    current_branch: str | None = None
+    head_sha: str | None = None
+    is_dirty: bool = False
+    detected_stacks: list[str] = Field(default_factory=list)
+    openapi_paths: list[str] = Field(default_factory=list)
+    file_count: int = 0
+    warnings: list[str] = Field(default_factory=list)
 
 
 class RunAgentCreateRequest(BaseModel):

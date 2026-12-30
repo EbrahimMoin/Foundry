@@ -156,6 +156,7 @@ def validate_workspace_tree(
     max_yaml_bytes: int = 1_048_576,
     max_yaml_aliases: int = 32,
     ignore_git_dir: bool = False,
+    ignored_dirs: frozenset[str] = frozenset(),
 ) -> None:
     """Recursively reject symlinks, FIFOs/devices, and YAML bombs before any host tool reads."""
     if not root.exists() and not root.is_symlink():
@@ -169,6 +170,8 @@ def validate_workspace_tree(
             dirnames.remove(".git")
         if ignore_git_dir and current == root and ".git" in filenames:
             filenames.remove(".git")
+        if ignored_dirs:
+            dirnames[:] = [d for d in dirnames if d not in ignored_dirs]
 
         for dname in list(dirnames):
             dpath = current / dname

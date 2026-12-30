@@ -294,7 +294,7 @@ def normalize_api_key_var_name(raw: str) -> str:
     return cleaned
 
 
-AgentAuthSource = Literal["profile_default", "api_key", "openai_subscription"]
+AgentAuthSource = Literal["profile_default", "api_key", "openai_subscription", "acp_agent"]
 SecretBackendKind = Literal["keyring", "encrypted_vault", "cloud_encrypted"]
 
 
@@ -346,6 +346,7 @@ class AgentSlotConfig(BaseModel):
     model_profile: str = "@coder"
     auth_source: AgentAuthSource = "profile_default"
     api_key_var: str | None = None
+    acp_agent_id: str | None = None
     model_name: str | None = None
     enabled: bool = True
 
@@ -359,12 +360,28 @@ class AgentSlotConfig(BaseModel):
             raise ValueError(
                 f"Layer {self.layer} only allows roles {sorted(allowed)}, got '{self.role}'"
             )
+        if self.acp_agent_id is not None and self.acp_agent_id.strip():
+            self.acp_agent_id = self.acp_agent_id.strip().lower()
+            if self.auth_source == "profile_default":
+                self.auth_source = "acp_agent"
+        else:
+            self.acp_agent_id = None
         if self.api_key_var is not None and self.api_key_var.strip():
             self.api_key_var = normalize_api_key_var_name(self.api_key_var)
             if self.auth_source == "profile_default":
                 self.auth_source = "api_key"
         else:
             self.api_key_var = None
+        if self.auth_source == "acp_agent":
+            if int(self.layer) != 3:
+                raise ValueError(
+                    "ACP agent runtimes are supported on Layer 3 execution/verification slots only."
+                )
+            if not self.acp_agent_id:
+                raise ValueError("acp_agent_id is required when auth_source is 'acp_agent'.")
+            self.api_key_var = None
+        else:
+            self.acp_agent_id = None
         if self.auth_source in {"openai_subscription", "profile_default"}:
             self.api_key_var = None
         if self.model_name is not None and not self.model_name.strip():

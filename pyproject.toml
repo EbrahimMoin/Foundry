@@ -10,6 +10,7 @@ readme = "foundry_design_document.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 dependencies = [
+    "aiosqlite>=0.20",
     "alembic>=1.13",
     "anthropic>=0.40",
     "asyncpg>=0.30",
@@ -41,7 +42,6 @@ embeddings = ["fastembed>=0.4"]
 
 [dependency-groups]
 dev = [
-    "aiosqlite>=0.20",
     "mypy>=1.11",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",

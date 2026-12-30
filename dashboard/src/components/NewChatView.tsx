@@ -1,18 +1,28 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ArrowUp, Layers, Sparkles } from "lucide-react";
-import type { AgentRosterConfig, AutonomyConfig } from "../types";
+import { useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
+import { ArrowUp, FolderGit2, Layers, Sparkles } from "lucide-react";
+import type {
+  AgentRosterConfig,
+  AutonomyConfig,
+  RepoInspectResponse,
+  RepoMode,
+} from "../types";
 
 interface NewChatViewProps {
   defaultProjectName: string;
+  cloudMode?: boolean;
+  defaultRepoPath?: string | null;
   autonomy: AutonomyConfig | null;
   roster: AgentRosterConfig | null;
   onAutonomyChange: (preset: AutonomyConfig["preset"]) => Promise<void>;
   onOpenAgentsStudio: () => void;
+  onInspectRepo?: (path: string) => Promise<RepoInspectResponse>;
   onStartChat: (payload: {
     prompt: string;
     project_id?: string;
     autonomy_preset?: AutonomyConfig["preset"];
     auto_start?: boolean;
+    repo_mode?: RepoMode;
+    repo_path?: string | null;
   }) => Promise<void>;
 }
 
@@ -51,18 +61,31 @@ function getGreeting(): string {
 
 export function NewChatView({
   defaultProjectName,
+  cloudMode = false,
+  defaultRepoPath = null,
   autonomy,
   roster,
   onAutonomyChange,
   onOpenAgentsStudio,
+  onInspectRepo,
   onStartChat,
 }: NewChatViewProps) {
   const [prompt, setPrompt] = useState("");
   const [projectName, setProjectName] = useState(defaultProjectName || "app");
   const [projectDirty, setProjectDirty] = useState(false);
   const [autoStart, setAutoStart] = useState(true);
+  const [repoMode, setRepoMode] = useState<RepoMode>(
+    !cloudMode && defaultRepoPath ? "existing_repo" : "greenfield"
+  );
+  const [repoPath, setRepoPath] = useState(defaultRepoPath ?? "");
+  const [inspected, setInspected] = useState<RepoInspectResponse | null>(null);
+  const [inspectError, setInspectError] = useState<string | null>(null);
+  const [inspecting, setInspecting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const repoInputRef = useRef<HTMLInputElement | null>(null);
+  const repoErrorId = useId();
+  const modeGroupId = useId();
 
   useEffect(() => {
     if (!projectDirty && defaultProjectName) {
@@ -70,14 +93,52 @@ export function NewChatView({
     }
   }, [defaultProjectName, projectDirty]);
 
+  useEffect(() => {
+    if (!cloudMode && defaultRepoPath && !repoPath) {
+      setRepoPath(defaultRepoPath);
+    }
+  }, [cloudMode, defaultRepoPath, repoPath]);
+
+  const effectiveRepoMode: RepoMode = cloudMode ? "greenfield" : repoMode;
   const enabledAgents = (roster?.agents ?? []).filter((a) => a.enabled);
   const l1Count = enabledAgents.filter((a) => a.layer === 1).length;
   const l2Count = enabledAgents.filter((a) => a.layer === 2).length;
   const l3Count = enabledAgents.filter((a) => a.layer === 3).length;
 
+  const handleInspect = async () => {
+    if (!onInspectRepo) return;
+    const trimmed = repoPath.trim();
+    if (!trimmed) {
+      setInspected(null);
+      setInspectError("Enter an absolute local repository path to inspect.");
+      repoInputRef.current?.focus();
+      return;
+    }
+    setInspecting(true);
+    setInspectError(null);
+    try {
+      const info = await onInspectRepo(trimmed);
+      setInspected(info);
+      if (!projectDirty && info.name) {
+        setProjectName(info.name);
+      }
+    } catch (err) {
+      setInspected(null);
+      setInspectError(err instanceof Error ? err.message : String(err));
+      repoInputRef.current?.focus();
+    } finally {
+      setInspecting(false);
+    }
+  };
+
   const submitPrompt = async () => {
     const cleaned = prompt.trim();
     if (!cleaned || submitting) return;
+    if (effectiveRepoMode === "existing_repo" && !repoPath.trim()) {
+      setInspectError("Enter a local git repository path or switch back to New App.");
+      repoInputRef.current?.focus();
+      return;
+    }
     setSubmitting(true);
     try {
       await onStartChat({
@@ -85,6 +146,8 @@ export function NewChatView({
         project_id: projectName.trim() || defaultProjectName || "app",
         autonomy_preset: autonomy?.preset,
         auto_start: autoStart,
+        repo_mode: effectiveRepoMode,
+        repo_path: effectiveRepoMode === "existing_repo" ? repoPath.trim() : null,
       });
       setPrompt("");
     } finally {
@@ -94,6 +157,10 @@ export function NewChatView({
 
   const handleKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === "Enter" && !e.shiftKey) {
+      // IME-safe Enter submit including Safari keyCode 229 fallback
+      if (e.nativeEvent.isComposing || e.keyCode === 229) {
+        return;
+      }
       e.preventDefault();
       void submitPrompt();
     }
@@ -122,6 +189,169 @@ export function NewChatView({
             Start a clean contract-first run backed by your 3-layer agent hierarchy.
           </p>
         </div>
+
+        {/* Local-Mode Target Toggle: New App vs Existing Local Repo */}
+        {!cloudMode && (
+          <div className="space-y-2.5">
+            <fieldset className="flex justify-center">
+              <legend className="sr-only">Workspace target mode</legend>
+              <div
+                className="inline-flex items-center rounded-full border p-0.5 text-[12px]"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-hairline)",
+                }}
+              >
+                {(
+                  [
+                    { value: "greenfield" as const, label: "New App" },
+                    { value: "existing_repo" as const, label: "Existing Repo" },
+                  ] as const
+                ).map((opt) => {
+                  const active = effectiveRepoMode === opt.value;
+                  return (
+                    <label
+                      key={opt.value}
+                      className="cursor-pointer px-3.5 py-1 rounded-full transition-colors flex items-center gap-1.5"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: "var(--bg-active)",
+                              color: "var(--ink-primary)",
+                              fontWeight: 500,
+                            }
+                          : { color: "var(--ink-muted)" }
+                      }
+                    >
+                      <input
+                        type="radio"
+                        name={modeGroupId}
+                        value={opt.value}
+                        checked={active}
+                        onChange={() => {
+                          setRepoMode(opt.value);
+                          setInspectError(null);
+                        }}
+                        className="sr-only"
+                      />
+                      {opt.value === "existing_repo" && (
+                        <FolderGit2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>{opt.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+
+            {effectiveRepoMode === "existing_repo" && (
+              <div
+                className="rounded-xl border p-3 space-y-2"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: inspectError
+                    ? "var(--status-danger-border)"
+                    : "var(--border-hairline)",
+                }}
+              >
+                <div className="flex items-center gap-2">
+                  <label htmlFor={`${modeGroupId}-repo-path`} className="sr-only">
+                    Local repository path
+                  </label>
+                  <input
+                    ref={repoInputRef}
+                    id={`${modeGroupId}-repo-path`}
+                    type="text"
+                    value={repoPath}
+                    aria-invalid={inspectError ? "true" : "false"}
+                    aria-describedby={inspectError ? repoErrorId : undefined}
+                    onChange={(e) => {
+                      setRepoPath(e.target.value);
+                      if (inspectError) setInspectError(null);
+                    }}
+                    placeholder="/path/to/your/git-repo"
+                    className="flex-1 h-8 px-2.5 rounded-lg border font-mono text-[11.5px]"
+                    style={{
+                      backgroundColor: "var(--bg-canvas)",
+                      borderColor: inspectError
+                        ? "var(--status-danger-border)"
+                        : "var(--border-hairline)",
+                      color: "var(--ink-primary)",
+                    }}
+                  />
+                  <button
+                    type="button"
+                    disabled={inspecting || !onInspectRepo}
+                    onClick={() => void handleInspect()}
+                    className="h-8 px-3 rounded-lg border text-[12px] font-medium hover:bg-[var(--bg-hover)] disabled:opacity-50 shrink-0"
+                    style={{
+                      backgroundColor: "var(--bg-canvas)",
+                      borderColor: "var(--border-hairline)",
+                      color: "var(--ink-primary)",
+                    }}
+                  >
+                    {inspecting ? "Inspecting…" : "Inspect"}
+                  </button>
+                </div>
+
+                {inspectError && (
+                  <p
+                    id={repoErrorId}
+                    role="alert"
+                    className="text-[11.5px]"
+                    style={{ color: "var(--status-danger)" }}
+                  >
+                    {inspectError}
+                  </p>
+                )}
+
+                <div role="status" aria-live="polite" className="text-[11.5px] text-[var(--ink-secondary)]">
+                  {inspected ? (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span
+                        className="px-2 py-0.5 rounded-full font-mono text-[10.5px]"
+                        style={{
+                          backgroundColor: "var(--accent-soft)",
+                          color: "var(--accent)",
+                        }}
+                      >
+                        {inspected.current_branch ?? "detached"}
+                        {inspected.head_sha ? ` @ ${inspected.head_sha.slice(0, 7)}` : ""}
+                      </span>
+                      {inspected.detected_stacks.length > 0 && (
+                        <span className="font-mono text-[10.5px] text-[var(--ink-muted)]">
+                          {inspected.detected_stacks.join(" · ")}
+                        </span>
+                      )}
+                      {inspected.openapi_paths.length > 0 && (
+                        <span className="font-mono text-[10.5px] text-[var(--ink-muted)]">
+                          · OpenAPI: {inspected.openapi_paths[0]}
+                        </span>
+                      )}
+                      <span className="text-[var(--ink-muted)]">
+                        · Isolates edits on foundry/&lt;run_id&gt;
+                      </span>
+                      {inspected.warnings.map((w) => (
+                        <span
+                          key={w}
+                          className="w-full text-[11px]"
+                          style={{ color: "var(--status-warn)" }}
+                        >
+                          {w}
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-[var(--ink-muted)]">
+                      Clones HEAD onto an isolated <code className="font-mono">foundry/&lt;run_id&gt;</code>{" "}
+                      branch — never mutates your checked-out working tree.
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Centered Rounded Botanical Composer */}
         <div

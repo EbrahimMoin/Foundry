@@ -74,7 +74,7 @@ Once Track A proves the core control plane on the web, Track B packages the same
 
 | Slice | Scope | Deliverables |
 | --- | --- | --- |
-| **`L1`** | Embedded SQLite Storage | Implement `SQLiteBlackboardRepository` + automatic local state init (`~/.foundry/foundry.db`) so local `foundry serve` requires zero external DB setup. |
+| **`L1`** *(Completed — Phase A)* | Embedded SQLite Storage & Local Control Plane | Implemented `SQLiteBlackboardRepository` (`~/.foundry/foundry.db`, WAL mode, monotonic outbox `outbox_seq`, optimistic locking, prefix-aware reservations); made `foundry serve` default to zero-Docker SQLite; added official local-only stdio ACP worker adapters (`agy acp`, Gemini CLI, Claude Code ACP, Codex ACP, OpenCode, Goose) and isolated `foundry/<run_id>` Existing-Repo (brownfield) mode. |
 | **`L2`** | OS-Native Sandboxing | Implement `NativeLocalSandboxProvider` with deterministic symlink/path pre-walk, OS-native filesystem/network restrictions, and human approval prompts for package installs. |
 | **`L3`** | Native Tauri App & Cloud Hybrid | Package `dashboard/` + local daemon in Tauri installers (`.msi`/`.dmg`/`.AppImage`) plus optional sign-in to sync/offload to `foundr.ai`. |
 

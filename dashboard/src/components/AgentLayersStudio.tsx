@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { isCloudBackendConfigured } from "../api";
 import type {
+  ACPServersResponse,
   AgentAuthSource,
   AgentLayer,
   AgentRecord,
@@ -34,6 +35,8 @@ interface AgentLayersStudioProps {
   apiKeys: ApiKeysStatusResponse | null;
   catalog?: ProviderCatalogEntry[];
   openAiSub?: OpenAISubscriptionStatus | null;
+  acpServers?: ACPServersResponse | null;
+  cloudMode?: boolean;
   keyModelsMap?: Record<string, string[]>;
   activeRunId?: string | null;
   runAgents?: AgentRecord[];
@@ -46,6 +49,7 @@ interface AgentLayersStudioProps {
     model_profile: string;
     auth_source?: AgentAuthSource;
     api_key_var?: string | null;
+    acp_agent_id?: string | null;
     model_name?: string | null;
     enabled?: boolean;
   }) => Promise<void>;
@@ -55,8 +59,10 @@ interface AgentLayersStudioProps {
       model_profile?: string;
       auth_source?: AgentAuthSource;
       api_key_var?: string | null;
+      acp_agent_id?: string | null;
       model_name?: string | null;
       clear_api_key?: boolean;
+      clear_acp_agent?: boolean;
       clear_model_name?: boolean;
       enabled?: boolean;
     }
@@ -133,6 +139,8 @@ export function AgentLayersStudio({
   apiKeys,
   catalog = [],
   openAiSub,
+  acpServers = null,
+  cloudMode = false,
   keyModelsMap = {},
   activeRunId,
   runAgents = [],
@@ -191,7 +199,14 @@ export function AgentLayersStudio({
   const savedKeys = apiKeys?.keys ?? [];
   const diversity = models ? checkVerifierDiversity(models) : null;
   const showOpenAiSub =
-    !isCloudBackendConfigured() && openAiSub?.available_in_current_mode !== false;
+    !cloudMode &&
+    !isCloudBackendConfigured() &&
+    openAiSub?.available_in_current_mode !== false;
+  const showLocalAcp =
+    !cloudMode &&
+    !isCloudBackendConfigured() &&
+    acpServers?.available_in_current_mode !== false;
+  const acpList = acpServers?.servers ?? [];
   const subModels = openAiSub?.models ?? ["gpt-5", "gpt-5-codex", "o4-mini", "gpt-4.1"];
 
   const modelsForKeyVar = (keyVar: string | null | undefined): string[] => {
@@ -240,6 +255,7 @@ export function AgentLayersStudio({
     setSubmitting(true);
     try {
       const isKey = draftAuthChoice.startsWith("key:");
+      const isAcp = draftAuthChoice.startsWith("acp:");
       const isSub = draftAuthChoice === "openai_subscription";
       await onCreateAgentSlot({
         name: draftName.trim(),
@@ -248,8 +264,15 @@ export function AgentLayersStudio({
         domain: addingLayer === 1 ? null : draftDomain.trim() || null,
         parent_id: addingLayer === 1 ? null : draftParentId || null,
         model_profile: draftProfile,
-        auth_source: isSub ? "openai_subscription" : isKey ? "api_key" : "profile_default",
+        auth_source: isAcp
+          ? "acp_agent"
+          : isSub
+            ? "openai_subscription"
+            : isKey
+              ? "api_key"
+              : "profile_default",
         api_key_var: isKey ? draftAuthChoice.slice(4) : null,
+        acp_agent_id: isAcp ? draftAuthChoice.slice(4) : null,
         model_name: isKey || isSub ? draftModelName.trim() || null : null,
         enabled: true,
       });
@@ -264,6 +287,16 @@ export function AgentLayersStudio({
       await onUpdateAgentSlot(slot.id, {
         auth_source: "profile_default",
         clear_api_key: true,
+        clear_acp_agent: true,
+        clear_model_name: true,
+      });
+      return;
+    }
+    if (choice.startsWith("acp:")) {
+      await onUpdateAgentSlot(slot.id, {
+        auth_source: "acp_agent",
+        acp_agent_id: choice.slice(4),
+        clear_api_key: true,
         clear_model_name: true,
       });
       return;
@@ -276,6 +309,7 @@ export function AgentLayersStudio({
       await onUpdateAgentSlot(slot.id, {
         auth_source: "openai_subscription",
         clear_api_key: true,
+        clear_acp_agent: true,
         model_name: picked,
       });
       return;
@@ -290,6 +324,7 @@ export function AgentLayersStudio({
       await onUpdateAgentSlot(slot.id, {
         auth_source: "api_key",
         api_key_var: keyVar,
+        clear_acp_agent: true,
         ...(picked ? { model_name: picked } : { clear_model_name: true }),
       });
     }
@@ -488,11 +523,17 @@ export function AgentLayersStudio({
                       const pName = parentName(slot.parent_id);
 
                       const authValue =
-                        slot.auth_source === "openai_subscription"
-                          ? "openai_subscription"
-                          : slot.auth_source === "api_key" && slot.api_key_var
-                            ? `key:${slot.api_key_var}`
-                            : "";
+                        slot.auth_source === "acp_agent" && slot.acp_agent_id
+                          ? `acp:${slot.acp_agent_id}`
+                          : slot.auth_source === "openai_subscription"
+                            ? "openai_subscription"
+                            : slot.auth_source === "api_key" && slot.api_key_var
+                              ? `key:${slot.api_key_var}`
+                              : "";
+                      const acpEntry =
+                        slot.auth_source === "acp_agent" && slot.acp_agent_id
+                          ? acpList.find((s) => s.id === slot.acp_agent_id)
+                          : undefined;
 
                       const keyEntry =
                         slot.auth_source === "api_key" && slot.api_key_var
@@ -539,7 +580,11 @@ export function AgentLayersStudio({
                               <div className="text-[11px] text-[var(--ink-muted)] mt-0.5 flex flex-wrap items-center gap-1">
                                 <span>{slot.role.replace(/_/g, " ")}</span>
                                 {pName && <span>· ↑ {pName}</span>}
-                                {slot.auth_source === "api_key" && keyEntry ? (
+                                {slot.auth_source === "acp_agent" && acpEntry ? (
+                                  <span style={{ color: "var(--accent)" }}>
+                                    · ACP ({acpEntry.family})
+                                  </span>
+                                ) : slot.auth_source === "api_key" && keyEntry ? (
                                   <span style={{ color: "var(--accent)" }}>
                                     · {keyEntry.provider_label}
                                   </span>
@@ -610,18 +655,54 @@ export function AgentLayersStudio({
                                     OpenAI Subscription (Codex CLI)
                                   </option>
                                 )}
+                                {slot.layer === 3 &&
+                                  (showLocalAcp || slot.auth_source === "acp_agent") &&
+                                  acpList.length > 0 && (
+                                    <optgroup label="Local ACP Agent Runtimes">
+                                      {acpList.map((srv) => (
+                                        <option key={srv.id} value={`acp:${srv.id}`}>
+                                          {srv.label}
+                                          {srv.installed ? "" : " (not installed)"}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                  )}
                               </select>
                             </label>
 
                             <label className="space-y-1">
                               <span className="block text-[10.5px] text-[var(--ink-muted)]">
-                                {slot.auth_source === "api_key"
-                                  ? `2. Model (${keyEntry?.provider_label ?? "Key"})`
-                                  : slot.auth_source === "openai_subscription"
-                                    ? "2. Model (Codex CLI)"
-                                    : "2. Model Profile"}
+                                {slot.auth_source === "acp_agent"
+                                  ? "2. ACP Runtime"
+                                  : slot.auth_source === "api_key"
+                                    ? `2. Model (${keyEntry?.provider_label ?? "Key"})`
+                                    : slot.auth_source === "openai_subscription"
+                                      ? "2. Model (Codex CLI)"
+                                      : "2. Model Profile"}
                               </span>
-                              {slot.auth_source === "profile_default" ? (
+                              {slot.auth_source === "acp_agent" ? (
+                                <div
+                                  className="w-full h-8 rounded-lg border px-2 flex items-center justify-between gap-1 font-mono text-[10.5px]"
+                                  style={{
+                                    backgroundColor: "var(--bg-surface)",
+                                    borderColor: "var(--border-hairline)",
+                                    color: "var(--ink-primary)",
+                                  }}
+                                >
+                                  <span className="truncate">
+                                    {acpEntry ? acpEntry.command.join(" ") : slot.acp_agent_id}
+                                  </span>
+                                  <span
+                                    className="px-1.5 py-0.5 rounded-full text-[9.5px] shrink-0"
+                                    style={{
+                                      backgroundColor: "var(--accent-soft)",
+                                      color: "var(--accent)",
+                                    }}
+                                  >
+                                    {acpEntry?.family ?? "acp"}
+                                  </span>
+                                </div>
+                              ) : slot.auth_source === "profile_default" ? (
                                 <select
                                   aria-label={`Model profile for ${slot.name}`}
                                   value={normProf}
@@ -969,19 +1050,47 @@ export function AgentLayersStudio({
                         OpenAI Subscription (Codex CLI)
                       </option>
                     )}
+                    {activeLayerMeta.layer === 3 && showLocalAcp && acpList.length > 0 && (
+                      <optgroup label="Local ACP Agent Runtimes">
+                        {acpList.map((srv) => (
+                          <option key={srv.id} value={`acp:${srv.id}`}>
+                            {srv.label}
+                            {srv.installed ? "" : " (not installed)"}
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
                   </select>
                 </label>
 
                 <label className="block space-y-1">
                   <span className="text-[12px] font-medium text-[var(--ink-primary)]">
                     2. Model{" "}
-                    {draftKeyEntry
-                      ? `(${draftKeyEntry.provider_label})`
-                      : draftAuthChoice === "openai_subscription"
-                        ? "(Codex CLI)"
-                        : "(From Profile)"}
+                    {draftAuthChoice.startsWith("acp:")
+                      ? "(Managed by ACP CLI)"
+                      : draftKeyEntry
+                        ? `(${draftKeyEntry.provider_label})`
+                        : draftAuthChoice === "openai_subscription"
+                          ? "(Codex CLI)"
+                          : "(From Profile)"}
                   </span>
-                  {draftAuthChoice === "" ? (
+                  {draftAuthChoice.startsWith("acp:") ? (
+                    <div
+                      className="h-9 px-3 rounded-xl border flex items-center justify-between font-mono text-[11.5px] text-[var(--ink-primary)]"
+                      style={{
+                        backgroundColor: "var(--bg-canvas)",
+                        borderColor: "var(--border-hairline)",
+                      }}
+                    >
+                      <span className="truncate">
+                        {acpList.find((s) => s.id === draftAuthChoice.slice(4))?.command.join(" ") ??
+                          draftAuthChoice.slice(4)}
+                      </span>
+                      <span className="text-[10.5px]" style={{ color: "var(--accent)" }}>
+                        {acpList.find((s) => s.id === draftAuthChoice.slice(4))?.family ?? "acp"}
+                      </span>
+                    </div>
+                  ) : draftAuthChoice === "" ? (
                     <div
                       className="h-9 px-3 rounded-xl border flex items-center font-mono text-[11.5px] text-[var(--ink-muted)]"
                       style={{

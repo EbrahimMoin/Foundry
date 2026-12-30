@@ -301,6 +301,8 @@ export interface RuntimeSettingsResponse {
   sandbox_provider?: "modal" | "docker" | "replay_mock" | "unconfigured";
   modal_configured?: boolean;
   modal_app_name?: string | null;
+  default_repo_path?: string | null;
+  blackboard_backend?: "sqlite" | "postgres" | "json" | "memory";
 }
 
 export type PreviewEnv = "sandbox" | "local" | "staging" | "production";
@@ -350,6 +352,49 @@ export interface ChatSessionSummary {
 
 export type ExecutionMode = "auto" | "plan_only" | "sandbox";
 
+export type RepoMode = "greenfield" | "existing_repo";
+
+export interface ACPServerStatus {
+  id: string;
+  label: string;
+  command: string[];
+  family: string;
+  description: string;
+  install_hint: string;
+  auth_note: string;
+  supports_mcp: boolean;
+  installed: boolean;
+  binary_path: string | null;
+  available_in_current_mode: boolean;
+}
+
+export interface ACPServersResponse {
+  available_in_current_mode: boolean;
+  servers: ACPServerStatus[];
+}
+
+export interface ACPProbeResponse {
+  agent_id: string;
+  ok: boolean;
+  server_name: string | null;
+  server_version: string | null;
+  protocol_version: number | null;
+  error: string | null;
+}
+
+export interface RepoInspectResponse {
+  path: string;
+  name: string;
+  is_git_repo: boolean;
+  current_branch: string | null;
+  head_sha: string | null;
+  is_dirty: boolean;
+  detected_stacks: string[];
+  openapi_paths: string[];
+  file_count: number;
+  warnings: string[];
+}
+
 export interface ChatRunCreatedResponse {
   run: RunRecord;
   chat: ChatSessionSummary;
@@ -369,7 +414,11 @@ export type AgentRole =
   | "integration"
   | "release";
 
-export type AgentAuthSource = "profile_default" | "api_key" | "openai_subscription";
+export type AgentAuthSource =
+  | "profile_default"
+  | "api_key"
+  | "openai_subscription"
+  | "acp_agent";
 
 export interface AgentSlotConfig {
   id: string;
@@ -381,6 +430,7 @@ export interface AgentSlotConfig {
   model_profile: string;
   auth_source: AgentAuthSource;
   api_key_var: string | null;
+  acp_agent_id?: string | null;
   model_name: string | null;
   enabled: boolean;
 }
